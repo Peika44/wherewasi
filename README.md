@@ -4,13 +4,16 @@
 
 You run Claude Code in one terminal and Codex in another. While you work with one, the other finishes or
 asks you something, and you don't notice. When you switch back, you spend minutes working out what it was
-doing and what it wants from you. wherewasi fixes both problems:
+doing and what it wants from you. Meanwhile, any idea you had along the way is already gone. wherewasi
+handles all three:
 
 - **It tells you when an agent needs you.** It uses the hooks that Claude Code and Codex already have, so
   you don't have to keep checking each terminal.
 - **It tells you where you left off.** Each time an agent stops, a small model reads the last part of the
   conversation and writes a four-line card: the goal, what the agent just did, what it's stuck on, and the
   decision it needs from you, with the options.
+- **It keeps your stray ideas.** Type `++ idea` in Claude Code, or run `wwi idea "…"` anywhere. The idea
+  waits on the right project's card.
 
 ```
 $ wwi
@@ -33,12 +36,40 @@ oura · codex · WAITING (3m)
 
 The card is written in the language you use with the agent.
 
+## Catch a thought before it's gone
+
+When you're deep in one task, an idea about another one comes up. If you don't write it down right away,
+you'll have lost it by the time you switch.
+
+- **In Claude Code,** type `++ your idea` (a Chinese IME's full-width `＋＋` works too). A hook saves the
+  idea and stops it from reaching the agent, so the agent's work isn't interrupted. Claude Code shows one
+  line to confirm.
+- **Anywhere else** (including next to Codex), run `wwi idea "your idea"`. Run `wwi idea` with no text and
+  it prompts you.
+
+Each idea is filed under the project you're in and records what you were doing at the time (`while: …`).
+The ideas for a project appear on its card, so you see them when you switch back.
+
+```
+$ wwi ideas
+  #  PROJECT         AGO  IDEA
+  2  oura             3h  周总结里加咖啡因时间线，看和下午犯困的关系
+  1  stock_tracking  20m  回测结果也导出一份 csv，方便对比参数
+                          while: 把止盈改成按 R 倍数计算
+
+$ wwi ideas done 1
+```
+
+**A global hotkey on macOS:** in the Shortcuts app, create a shortcut with *Ask for Input* followed by
+*Run Shell Script* (`~/.local/bin/wwi idea -p inbox "$1"`, with input passed as arguments). Then assign
+it a keyboard shortcut in its details.
+
 ## Install
 
 Requires Python 3.9+ and no other dependencies. Works on macOS and Linux.
 
 ```bash
-pipx install git+https://github.com/peikex-cmu-F25/wherewasi
+pipx install git+https://github.com/Peika44/wherewasi
 wwi install          # adds hooks to ~/.claude/settings.json and ~/.codex/config.toml (backups are kept)
 ```
 
@@ -53,6 +84,8 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi` / `wwi ls` | Inbox. Agents waiting on you come first. |
 | `wwi show [N\|project]` | The full card for one session. |
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
+| `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
+| `wwi ideas [done N…]` | List open ideas, or mark some done. |
 | `wwi watch` | Keep the inbox open in a spare pane. It refreshes every 2 s. |
 | `wwi clear --older-than 1` | Forget old sessions. |
 
@@ -86,6 +119,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `summarizer` | `WWI_SUMMARIZER` | `auto` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
 | `model` | `WWI_MODEL` | `claude-haiku-5-5` | The model for the `anthropic` backend. |
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
+| `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 
 **Privacy:** state stays on your machine in `~/.wherewasi`. The only data that leaves it is the last ~12k
 characters of a conversation, sent to the summarizer you picked. Use `heuristic` to send nothing. With
@@ -93,6 +127,8 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 
 ## Known gaps
 
+- `++` capture works only in Claude Code. Codex's `notify` hook can't intercept prompts, so use
+  `wwi idea` next to Codex.
 - Codex only reports when a turn ends. If Codex asks a question in the middle of a turn, wherewasi doesn't
   see it until the turn ends.
 - wherewasi can't yet switch you to the agent's terminal. You still switch windows yourself.
@@ -109,8 +145,12 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 
 同时开好几个 coding agent 时，切到一个就容易忘了另一个，切回去还要想半天。wherewasi 用 Claude Code
 和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"：目标、刚做完什么、
-卡在哪、要你决定什么（带选项）。安装方法是先 `pipx install git+https://github.com/peikex-cmu-F25/wherewasi`，
+卡在哪、要你决定什么（带选项）。安装方法是先 `pipx install git+https://github.com/Peika44/wherewasi`，
 再运行 `wwi install`。之后输入 `wwi` 打开收件箱，`wwi show 1` 查看卡片，`wwi note "…"` 给自己留言。
+
+突然想到点什么时：在 Claude Code 里输入 `++ 想法`（中文输入法打出的 `＋＋` 也行），它会被记下来，不会发给
+agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类，并记下你当时在做什么。切回那个项目时，
+想法会显示在卡片上。用 `wwi ideas` 查看全部想法。
 
 ## License
 

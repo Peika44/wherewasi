@@ -78,6 +78,8 @@ def read_claude_transcript(path: str, keep: int = 40):
                 text = "\n".join(t for t in texts if t).strip()
                 if not text or text.startswith(_SKIP_USER_PREFIXES):
                     continue
+                if unicodedata.normalize("NFKC", text[:2]) == "++":  # an idea for wherewasi, not for the agent
+                    continue
                 if not first_user:
                     first_user = text
                 recent.append({"role": "user", "text": text})

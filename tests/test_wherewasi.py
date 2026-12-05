@@ -190,6 +190,56 @@ class Install(Base):
         self.assertEqual(p.read_text(), 'notify = ["bash", "/home/me/notify.sh"]\n')
 
 
+class Ideas(Base):
+    def test_plus_plus_in_claude_is_captured_and_blocked(self):
+        base = {"session_id": "s5", "cwd": "/Users/p/stock_tracking"}
+        run_claude_hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "改 Strategy.swift 的回测"})
+        rc, out = run_claude_hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "＋＋ 回测结果也存一份 csv"})
+        self.assertEqual(rc, 0)
+        decision = json.loads(out)
+        self.assertEqual(decision["decision"], "block")
+        idea = store.load_ideas()[0]
+        self.assertEqual(idea["text"], "回测结果也存一份 csv")
+        self.assertEqual(idea["project"], "stock_tracking")
+        self.assertEqual(idea["context"], "改 Strategy.swift 的回测")
+        sess = store.get_session("claude:s5")
+        self.assertEqual(sess["turn"], 1)  # the idea did not count as a prompt
+        self.assertEqual(sess["last_user"], "改 Strategy.swift 的回测")
+
+    def test_normal_prompt_prints_nothing(self):
+        rc, out = run_claude_hook({"session_id": "s6", "cwd": "/x", "hook_event_name": "UserPromptSubmit",
+                                   "prompt": "a+b ++ c"})
+        self.assertEqual(out, "")
+        self.assertEqual(store.load_ideas(), [])
+
+    def test_cli_idea_files_under_session_project_and_done(self):
+        cwd = os.getcwd()
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "i1", "cwd": cwd,
+                                               "input-messages": ["加每周总结"], "last-assistant-message": "ok"})])
+        with redirect_stdout(io.StringIO()):
+            cli.main(["idea", "周总结里加咖啡因时间线"])
+            cli.main(["idea", "-p", "inbox", "wwi", "go", "跳到", "tmux"])
+        ideas = store.load_ideas()
+        self.assertEqual(ideas[0]["project"], os.path.basename(cwd))
+        self.assertEqual(ideas[0]["context"], "加每周总结")
+        self.assertEqual(ideas[1]["text"], "wwi go 跳到 tmux")
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "1"])
+        self.assertIn("咖啡因", out.getvalue())
+        self.assertNotIn("tmux", out.getvalue())
+        with redirect_stdout(io.StringIO()):
+            cli.main(["ideas", "done", "1"])
+        self.assertEqual([i["id"] for i in cli.open_ideas()], [2])
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["ls"])
+        self.assertIn("1 open idea ", out.getvalue())
+
+    def test_idea_outside_any_project_goes_to_inbox(self):
+        with mock.patch("os.getcwd", return_value=self.tmp.name), redirect_stdout(io.StringIO()):
+            cli.main(["idea", "随便一个想法"])
+        self.assertEqual(store.load_ideas()[0]["project"], "inbox")
+
+
 class Cli(Base):
     def test_ls_and_show(self):
         cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "aa", "cwd": "/p/oura",

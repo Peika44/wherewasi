@@ -83,8 +83,12 @@ def next_line(st: str, sess: dict) -> str:
 
 def cmd_ls(args) -> int:
     rows = inbox(args.all)
+    n_ideas = len(open_ideas())
+    idea_hint = f"💡 {n_ideas} open idea{'s' if n_ideas != 1 else ''} · `wwi ideas`" if n_ideas else ""
     if not rows:
         print("No agent sessions yet. Run `wwi install`, then use Claude Code or Codex as usual.")
+        if idea_hint:
+            print(idea_hint)
         return 0
     width = shutil.get_terminal_size((100, 20)).columns
     proj_w = min(18, max(display_width(s.get("project", "")) for _, s in rows) + 1)
@@ -95,7 +99,10 @@ def cmd_ls(args) -> int:
         label = _color(f"{LABEL.get(st, st):<10}", COLOR.get(st, "0"))
         print(f"{i:>2}  {label}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
               f"{fit(sess.get('project', '?'), proj_w)} {fit(next_line(st, sess), rest).rstrip()}")
-    print(_dim("\n`wwi show N` for the full card · `wwi note \"…\"` to leave yourself a note"))
+    print()
+    if idea_hint:
+        print(idea_hint)
+    print(_dim("`wwi show N` for the full card · `++ idea` in Claude Code or `wwi idea \"…\"` to catch a thought"))
     return 0
 
 
@@ -144,6 +151,11 @@ def cmd_show(args) -> int:
         print(f"{' ' * pad}  {i}) {opt}")
     if sess.get("note"):
         row(L["note"], f"{sess['note']}  {_dim('(' + ago(sess.get('note_at')) + ' ago)')}")
+    ideas = open_ideas(sess.get("project"))
+    if ideas:
+        print()
+        print(f"💡 {'这个项目的想法' if zh else 'Ideas for this project'}")
+        print_ideas(ideas, show_project=False)
     print()
     print(_dim(f"card: {sess.get('card_source', '-')} · session {sess['key']}"))
     return 0
@@ -166,6 +178,81 @@ def cmd_note(args) -> int:
         return 1
     store.update_session(sess["key"], {"note": text, "note_at": time.time()})
     print(f"Noted on {sess.get('project')} · {sess.get('agent')}: {trunc(text, 80) or '(cleared)'}")
+    return 0
+
+
+def _project_for(cwd: str):
+    """Which project a folder belongs to: a known agent session's folder, else the git root, else the inbox."""
+    cwd = os.path.abspath(cwd)
+    sessions = sorted(store.load_sessions().values(), key=lambda s: -len(s.get("cwd") or ""))
+    for s in sessions:
+        sc = s.get("cwd") or ""
+        if sc and (cwd == sc or cwd.startswith(sc.rstrip("/") + "/")):
+            same = [x for x in sessions if x.get("cwd") == sc]
+            latest = max(same, key=lambda x: x.get("updated", 0))
+            return latest.get("project") or os.path.basename(sc), sc, latest
+    d = cwd
+    while d and d != os.path.dirname(d):
+        if os.path.exists(os.path.join(d, ".git")):
+            return os.path.basename(d), d, None
+        d = os.path.dirname(d)
+    return "inbox", cwd, None
+
+
+def open_ideas(project=None):
+    ideas = [i for i in store.load_ideas() if not i.get("done_at")]
+    return [i for i in ideas if project is None or i.get("project") == project]
+
+
+def cmd_idea(args) -> int:
+    text = " ".join(args.text).strip()
+    if not text:
+        try:
+            text = input("💡 ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 1
+    if not text:
+        return 1
+    project, cwd, sess = _project_for(os.getcwd())
+    if args.project:
+        project, sess = args.project, None
+    context = ""
+    if sess:
+        context = trunc(sess.get("last_user") or sess.get("goal") or "", 120)
+    idea = store.add_idea(text, project, cwd, context, sess["key"] if sess else "")
+    print(f"💡 #{idea['id']} saved ({project})")
+    return 0
+
+
+def print_ideas(ideas, show_project=True) -> None:
+    for i in ideas:
+        proj = fit(i.get("project", ""), 15) if show_project else ""
+        mark = "✓ " if i.get("done_at") else ""
+        line = f"{i['id']:>3}  {proj}{ago(i.get('created')):>4}  {mark}{i['text']}"
+        print(line)
+        if i.get("context"):
+            print(_dim(" " * (11 + (15 if show_project else 0)) + f"while: {i['context']}"))
+
+
+def cmd_ideas(args) -> int:
+    if args.action == "done":
+        ids = [int(x) for x in args.ids if x.isdigit()]
+        done = store.mark_ideas_done(ids)
+        for i in done:
+            print(f"✓ #{i['id']} {trunc(i['text'], 60)}")
+        if not done:
+            print("Nothing marked. `wwi ideas` shows the numbers.")
+        return 0
+    ideas = store.load_ideas() if args.all else open_ideas()
+    if args.project:
+        ideas = [i for i in ideas if i.get("project") == args.project]
+    if not ideas:
+        print("No ideas yet. In Claude Code type `++ your idea`; anywhere else, `wwi idea \"…\"`.")
+        return 0
+    ideas.sort(key=lambda i: (i.get("project", ""), i["id"]))
+    print(_dim(f"{'#':>3}  {fit('PROJECT', 15)}{'AGO':>4}  IDEA"))
+    print_ideas(ideas)
+    print(_dim("\n`wwi ideas done 3 5` when you've dealt with them"))
     return 0
 
 
@@ -229,6 +316,18 @@ def main(argv=None) -> int:
     s.add_argument("--to", help="number from `wwi ls`, session id prefix or project name")
     s.add_argument("text", nargs="*")
     s.set_defaults(func=cmd_note)
+
+    s = sub.add_parser("idea", help="catch a thought before it's gone (tagged with the project you're in)")
+    s.add_argument("--project", "-p", help="file it under this project instead")
+    s.add_argument("text", nargs="*")
+    s.set_defaults(func=cmd_idea)
+
+    s = sub.add_parser("ideas", help="list open ideas, or `wwi ideas done 3 5`")
+    s.add_argument("action", nargs="?", choices=["done"])
+    s.add_argument("ids", nargs="*")
+    s.add_argument("-a", "--all", action="store_true", help="include ideas marked done")
+    s.add_argument("--project", "-p")
+    s.set_defaults(func=cmd_ideas)
 
     s = sub.add_parser("watch", help="keep the inbox open and refreshing")
     s.add_argument("-a", "--all", action="store_true")

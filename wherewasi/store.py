@@ -101,6 +101,60 @@ def delete_older_than(days: float) -> int:
     return removed
 
 
+# ---------------------------------------------------------------- ideas
+
+def _ideas_path() -> Path:
+    return home() / "ideas.json"
+
+
+def load_ideas() -> list:
+    p = _ideas_path()
+    if not p.exists():
+        return []
+    try:
+        return json.loads(p.read_text("utf-8"))
+    except Exception:
+        return []
+
+
+def _save_ideas(ideas: list) -> None:
+    p = _ideas_path()
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(ideas, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, p)
+
+
+def add_idea(text: str, project: str, cwd: str = "", context: str = "", session: str = "") -> dict:
+    with locked():
+        ideas = load_ideas()
+        idea = {
+            "id": max((i["id"] for i in ideas), default=0) + 1,
+            "text": text,
+            "project": project,
+            "cwd": cwd,
+            "context": context,
+            "session": session,
+            "created": time.time(),
+            "done_at": None,
+        }
+        ideas.append(idea)
+        _save_ideas(ideas)
+    return idea
+
+
+def mark_ideas_done(ids) -> list:
+    ids = set(ids)
+    done = []
+    with locked():
+        ideas = load_ideas()
+        for idea in ideas:
+            if idea["id"] in ids and not idea.get("done_at"):
+                idea["done_at"] = time.time()
+                done.append(idea)
+        _save_ideas(ideas)
+    return done
+
+
 def append_event(event: dict) -> None:
     event = dict(event, ts=time.time())
     with locked():
@@ -118,7 +172,7 @@ def log_error(where: str) -> None:
 
 
 def load_config() -> dict:
-    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5"}
+    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++"}
     p = home() / "config.json"
     if p.exists():
         try:

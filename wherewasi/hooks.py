@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from . import notify, store
@@ -48,7 +49,34 @@ def spawn_worker(key: str, turn: int, do_notify: bool) -> None:
 _IDLE_NOTICE = ("idle_prompt",)
 
 
-def handle_claude(payload: dict) -> None:
+def idea_text(prompt: str, prefix: str):
+    """'++ some idea' -> 'some idea'. Also accepts the full-width ＋＋ a Chinese IME types."""
+    prompt = (prompt or "").lstrip()
+    if prefix and unicodedata.normalize("NFKC", prompt[: len(prefix)]) == prefix:
+        return prompt[len(prefix):].strip()
+    return None
+
+
+def session_context(sess) -> str:
+    if not sess:
+        return ""
+    return trunc(sess.get("last_user") or sess.get("goal") or "", 120)
+
+
+def capture_idea_from_prompt(key: str, base: dict, prompt: str):
+    """If the prompt is an idea, save it and return the hook output that stops it reaching the agent."""
+    text = idea_text(prompt, store.load_config().get("idea_prefix", "++"))
+    if text is None:
+        return None
+    if not text:
+        return json.dumps({"decision": "block", "reason": "wherewasi: empty idea, nothing saved"})
+    idea = store.add_idea(text, base["project"], base["cwd"], session_context(store.get_session(key)), key)
+    store.append_event({"agent": base["agent"], "event": "idea", "key": key, "idea": idea["id"]})
+    reason = f"💡 #{idea['id']} saved to wherewasi ({base['project']}). Not sent to the agent. `wwi ideas` lists them."
+    return json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False)
+
+
+def handle_claude(payload: dict):
     event = payload.get("hook_event_name", "")
     sid = payload.get("session_id") or "unknown"
     key = f"claude:{sid}"
@@ -61,17 +89,22 @@ def handle_claude(payload: dict) -> None:
         "transcript_path": payload.get("transcript_path"),
     }
     now = time.time()
-    store.append_event({"agent": "claude", "event": event, "key": key})
 
     if event == "UserPromptSubmit":
         prompt = (payload.get("prompt") or "").strip()
+        out = capture_idea_from_prompt(key, base, prompt)
+        if out:
+            return out
+        store.append_event({"agent": "claude", "event": event, "key": key})
         store.update_session(
             key,
             {**base, "status": "working", "status_since": now, "waiting_reason": "", "last_user": trunc(prompt, 300)},
             defaults={"goal": trunc(prompt, 300)},
             incr_turn=True,
         )
-    elif event == "Stop":
+        return None
+    store.append_event({"agent": "claude", "event": event, "key": key})
+    if event == "Stop":
         sess = store.update_session(key, {**base, "status": "idle", "status_since": now, "waiting_reason": ""})
         spawn_worker(key, sess["turn"], do_notify=True)
     elif event == "Notification":
@@ -189,7 +222,9 @@ def run_hook(agent: str, argv) -> int:
     try:
         if agent == "claude":
             raw = sys.stdin.read()
-            handle_claude(json.loads(raw) if raw.strip() else {})
+            out = handle_claude(json.loads(raw) if raw.strip() else {})
+            if out:
+                sys.stdout.write(out)  # only ever a JSON decision; plain stdout would reach the prompt
         elif agent == "codex":
             try:
                 handle_codex(json.loads(argv[-1]) if argv else {})
