@@ -172,7 +172,7 @@ def log_error(where: str) -> None:
 
 
 def load_config() -> dict:
-    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++"}
+    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto"}
     p = home() / "config.json"
     if p.exists():
         try:
@@ -183,6 +183,7 @@ def load_config() -> dict:
         "summarizer": os.environ.get("WWI_SUMMARIZER"),
         "notify": os.environ.get("WWI_NOTIFY"),
         "model": os.environ.get("WWI_MODEL"),
+        "links": os.environ.get("WWI_LINKS"),
     }
     cfg.update({k: v for k, v in env.items() if v})
     return cfg

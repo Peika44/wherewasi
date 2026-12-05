@@ -64,6 +64,29 @@ $ wwi ideas done 1
 *Run Shell Script* (`~/.local/bin/wwi idea -p inbox "$1"`, with input passed as arguments). Then assign
 it a keyboard shortcut in its details.
 
+## Jump back to the agent
+
+Knowing which agent wants you is half of it; the other half is finding its terminal. `wwi go N` takes you
+there: it brings the agent's tab or pane to the front.
+
+```
+$ wwi go 1
+→ oura · codex: tmux pane %3 → iTerm2 tab
+```
+
+- **tmux**: selects the pane, then raises the terminal tab the tmux client is in.
+- **iTerm2 and Terminal.app**: selects the tab. macOS asks once whether wherewasi may control the terminal.
+- **WezTerm and kitty**: focuses the pane or window (kitty needs `allow_remote_control`).
+- **VS Code**: brings the project's window forward. Pick the terminal tab yourself.
+
+In `wwi ls` the project names are also links (`wwi://go/…`) that do the same, so you can click straight from
+the inbox (Cmd-click in iTerm2). `wwi install` registers the link handler: `~/Applications/wherewasi.app`
+on macOS, an `x-scheme-handler/wwi` desktop entry on Linux. A link only ever focuses a session wherewasi
+already knows about.
+
+The hooks record where each agent runs, so a session that was already open before you installed this
+becomes reachable after its next prompt.
+
 ## Install
 
 Requires Python 3.9+ and no other dependencies. Works on macOS and Linux.
@@ -71,6 +94,7 @@ Requires Python 3.9+ and no other dependencies. Works on macOS and Linux.
 ```bash
 pipx install git+https://github.com/Peika44/wherewasi
 wwi install          # adds hooks to ~/.claude/settings.json and ~/.codex/config.toml (backups are kept)
+                     # and registers wwi:// links (~/Applications/wherewasi.app on macOS)
 ```
 
 Restart any agents that are already running so they load the hooks. To remove the hooks, run `wwi uninstall`.
@@ -83,6 +107,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 |---|---|
 | `wwi` / `wwi ls` | Inbox. Agents waiting on you come first. |
 | `wwi show [N\|project]` | The full card for one session. |
+| `wwi go N` | Jump to the agent's terminal tab or pane. In `wwi ls`, clicking a project name does the same. |
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
@@ -120,6 +145,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `model` | `WWI_MODEL` | `claude-haiku-5-5` | The model for the `anthropic` backend. |
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
+| `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
 **Privacy:** state stays on your machine in `~/.wherewasi`. The only data that leaves it is the last ~12k
 characters of a conversation, sent to the summarizer you picked. Use `heuristic` to send nothing. With
@@ -131,11 +157,12 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
   `wwi idea` next to Codex.
 - Codex only reports when a turn ends. If Codex asks a question in the middle of a turn, wherewasi doesn't
   see it until the turn ends.
-- wherewasi can't yet switch you to the agent's terminal. You still switch windows yourself.
+- In VS Code, `wwi go` can raise the window but not pick the terminal tab.
+- Not every terminal makes `wwi://` links clickable; `wwi go N` works everywhere.
 
 ## Roadmap
 
-- [ ] `wwi go N`: focus the agent's tmux pane, iTerm tab or VS Code terminal
+- [x] `wwi go N`: focus the agent's tmux pane, iTerm tab or VS Code terminal
 - [ ] Answer simple questions from the inbox
 - [ ] A menu-bar app
 - [ ] Codex lifecycle hooks, Gemini CLI, OpenCode
@@ -151,6 +178,8 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 突然想到点什么时：在 Claude Code 里输入 `++ 想法`（中文输入法打出的 `＋＋` 也行），它会被记下来，不会发给
 agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类，并记下你当时在做什么。切回那个项目时，
 想法会显示在卡片上。用 `wwi ideas` 查看全部想法。
+
+想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
 
 ## License
 

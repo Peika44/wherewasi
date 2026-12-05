@@ -7,7 +7,7 @@ import shutil
 import sys
 import time
 
-from . import __version__, hooks, install, store
+from . import __version__, focus, hooks, install, store
 from .text import display_width, fit, has_cjk, trunc
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2}
@@ -95,14 +95,20 @@ def cmd_ls(args) -> int:
     head = f" #  {'STATUS':<10}{'AGO':>4}  {'AGENT':<7}{fit('PROJECT', proj_w)} NEXT"
     print(_dim(head))
     rest = max(20, width - display_width(head) + 4)
+    links = focus.links_enabled()
     for i, (st, sess) in enumerate(rows, 1):
         label = _color(f"{LABEL.get(st, st):<10}", COLOR.get(st, "0"))
+        project = fit(sess.get("project", "?"), proj_w)
+        if links and sess.get("term"):
+            project = focus.hyperlink(project, focus.url_for(sess["key"]))
         print(f"{i:>2}  {label}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
-              f"{fit(sess.get('project', '?'), proj_w)} {fit(next_line(st, sess), rest).rstrip()}")
+              f"{project} {fit(next_line(st, sess), rest).rstrip()}")
     print()
     if idea_hint:
         print(idea_hint)
-    print(_dim("`wwi show N` for the full card · `++ idea` in Claude Code or `wwi idea \"…\"` to catch a thought"))
+    jump = "click a project or `wwi go N`" if links else "`wwi go N`"
+    print(_dim(f"`wwi show N` for the full card · {jump} to jump to its terminal · "
+               "`++ idea` in Claude Code or `wwi idea \"…\"` to catch a thought"))
     return 0
 
 
@@ -131,8 +137,11 @@ def cmd_show(args) -> int:
     L = (dict(goal="目标", done="刚做完", blocked="卡在", decide="要你决定", note="你的笔记", asked="你上次说")
          if zh else dict(goal="Goal", done="Just did", blocked="Stuck on", decide="You decide", note="Your note",
                          asked="You last said"))
-    print(_color(f"{sess.get('project')} · {sess.get('agent')} · {LABEL.get(st, st)} ({ago(sess.get('status_since'))})",
-                 COLOR.get(st, "1")))
+    title = _color(f"{sess.get('project')} · {sess.get('agent')} · {LABEL.get(st, st)} ({ago(sess.get('status_since'))})",
+                   COLOR.get(st, "1"))
+    if focus.links_enabled() and sess.get("term"):
+        title = focus.hyperlink(title, focus.url_for(sess["key"]))
+    print(title)
     print(_dim(sess.get("cwd", "")))
     print()
     pad = 10 if zh else 13
@@ -159,6 +168,30 @@ def cmd_show(args) -> int:
     print()
     print(_dim(f"card: {sess.get('card_source', '-')} · session {sess['key']}"))
     return 0
+
+
+def cmd_go(args) -> int:
+    st, sess = _resolve(args.target)
+    if not sess:
+        print("No such session. `wwi ls` lists them.")
+        return 1
+    ok, where = focus.focus(sess)
+    print(f"{'→' if ok else '!'} {sess.get('project')} · {sess.get('agent')}: {where}")
+    return 0 if ok else 1
+
+
+def open_url(url: str) -> int:
+    """Called by the wwi:// link handler. Only ever focuses an existing session."""
+    key = focus.key_from_url(url)
+    sess = store.get_session(key) if key else None
+    if not sess:
+        return 1
+    ok, where = focus.focus(sess)
+    if not ok:
+        from . import notify
+
+        notify.send(f"wherewasi: {sess.get('project')}", where)
+    return 0 if ok else 1
 
 
 def cmd_note(args) -> int:
@@ -266,18 +299,24 @@ def cmd_watch(args) -> int:
         return 0
 
 
+_INSTALLERS = {"claude": (install.install_claude, install.uninstall_claude),
+               "codex": (install.install_codex, install.uninstall_codex),
+               "links": (install.install_links, install.uninstall_links)}
+
+
 def cmd_install(args) -> int:
-    targets = ["claude", "codex"] if args.agent == "all" else [args.agent]
+    targets = list(_INSTALLERS) if args.agent == "all" else [args.agent]
     for t in targets:
-        print(install.install_claude() if t == "claude" else install.install_codex())
-    print("Restart running agents so they load the new hooks. Then `wwi` shows your inbox.")
+        print(_INSTALLERS[t][0]())
+    if args.agent != "links":
+            print("Restart running agents so they load the new hooks. Then `wwi` shows your inbox.")
     return 0
 
 
 def cmd_uninstall(args) -> int:
-    targets = ["claude", "codex"] if args.agent == "all" else [args.agent]
+    targets = list(_INSTALLERS) if args.agent == "all" else [args.agent]
     for t in targets:
-        print(install.uninstall_claude() if t == "claude" else install.uninstall_codex())
+        print(_INSTALLERS[t][1]())
     return 0
 
 
@@ -299,6 +338,12 @@ def main(argv=None) -> int:
         except Exception:
             store.log_error("worker")
         return 0
+    if argv[:1] == ["_open"] and len(argv) >= 2:
+        try:
+            return open_url(argv[1])
+        except Exception:
+            store.log_error("open")
+            return 1
 
     p = argparse.ArgumentParser(prog="wwi", description="One inbox for all your coding agents.")
     p.add_argument("--version", action="version", version=f"wherewasi {__version__}")
@@ -311,6 +356,10 @@ def main(argv=None) -> int:
     s = sub.add_parser("show", help="the full where-was-I card for one session")
     s.add_argument("target", nargs="?", help="number from `wwi ls`, session id prefix or project name")
     s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("go", help="jump to the terminal tab or pane the agent runs in")
+    s.add_argument("target", nargs="?", help="number from `wwi ls`, session id prefix or project name")
+    s.set_defaults(func=cmd_go)
 
     s = sub.add_parser("note", help="leave yourself a note on the session in this folder")
     s.add_argument("--to", help="number from `wwi ls`, session id prefix or project name")
@@ -335,8 +384,8 @@ def main(argv=None) -> int:
     s.set_defaults(func=cmd_watch)
 
     for name, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):
-        s = sub.add_parser(name, help=f"{name} hooks for Claude Code and/or Codex")
-        s.add_argument("agent", nargs="?", default="all", choices=["all", "claude", "codex"])
+        s = sub.add_parser(name, help=f"{name} hooks for Claude Code and/or Codex, and the wwi:// link handler")
+        s.add_argument("agent", nargs="?", default="all", choices=["all", "claude", "codex", "links"])
         s.set_defaults(func=fn)
 
     s = sub.add_parser("clear", help="forget old sessions")

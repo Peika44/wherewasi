@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wherewasi import cli, hooks, install, store, summarize, text  # noqa: E402
+from wherewasi import cli, focus, hooks, install, store, summarize, text  # noqa: E402
 
 
 def write_transcript(path, entries):
@@ -267,6 +267,45 @@ class Cli(Base):
     def test_fit_handles_wide_chars(self):
         self.assertEqual(text.display_width(text.fit("睡眠目标睡眠目标", 9)), 9)
         self.assertEqual(text.fit("abc", 5), "abc  ")
+
+
+class Go(Base):
+    def test_capture_reads_terminal_env(self):
+        env = {"TERM_PROGRAM": "tmux", "TMUX": "/tmp/tmux-501/default,123,0", "TMUX_PANE": "%7",
+               "ITERM_SESSION_ID": "w0t2p0:ABC-123"}
+        with mock.patch.object(focus, "_controlling_tty", return_value="/dev/ttys004"):
+            term = focus.capture(env, pid=1)
+        self.assertEqual(term, {"program": "tmux", "tmux_pane": "%7", "tmux_socket": "/tmp/tmux-501/default",
+                                "iterm": "ABC-123", "tty": "/dev/ttys004"})
+
+    def test_hook_records_terminal(self):
+        with mock.patch.object(focus, "capture", return_value={"program": "iTerm.app", "tty": "/dev/ttys009"}):
+            run_claude_hook({"session_id": "t1", "cwd": "/p/x", "hook_event_name": "UserPromptSubmit", "prompt": "hi"})
+        self.assertEqual(store.get_session("claude:t1")["term"]["tty"], "/dev/ttys009")
+        # an idea is blocked before anything about the session (terminal included) is touched
+        with mock.patch.object(focus, "capture") as cap:
+            rc, out = run_claude_hook({"session_id": "t1", "cwd": "/p/x", "hook_event_name": "UserPromptSubmit",
+                                       "prompt": "++ later"})
+        cap.assert_not_called()
+        self.assertEqual(json.loads(out)["decision"], "block")
+        self.assertEqual(store.get_session("claude:t1")["turn"], 1)
+
+    def test_url_roundtrip_and_strict_parsing(self):
+        url = focus.url_for("claude:5f1c-aa")
+        self.assertEqual(focus.key_from_url(url), "claude:5f1c-aa")
+        for bad in ("wwi://go/", "http://go/claude:x", "wwi://go/a b", "wwi://go/x;rm -rf ~"):
+            self.assertIsNone(focus.key_from_url(bad))
+
+    def test_go_and_link_focus_the_session(self):
+        with mock.patch.object(focus, "capture", return_value={"program": "iTerm.app", "tty": "/dev/ttys009"}):
+            run_claude_hook({"session_id": "g1", "cwd": "/p/oura", "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        with mock.patch.object(focus, "focus", return_value=(True, "iTerm2 tab")) as f:
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(["go", "oura"]), 0)
+            self.assertIn("iTerm2 tab", out.getvalue())
+            self.assertEqual(cli.main(["_open", focus.url_for("claude:g1")]), 0)
+            self.assertEqual(cli.main(["_open", focus.url_for("claude:nope")]), 1)
+        self.assertEqual(f.call_count, 2)
 
 
 if __name__ == "__main__":

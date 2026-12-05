@@ -160,3 +160,100 @@ def uninstall_codex() -> str:
     _backup(p)
     p.write_text("\n".join(out) + ("\n" if out else ""), "utf-8")
     return f"- Codex: removed notify from {p}"
+
+
+# ---------------------------------------------------------------- wwi:// link handler
+
+APP_ID = "dev.wherewasi.links"
+_LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
+               "/Support/lsregister")
+
+
+def _links_marker() -> Path:
+    from . import store
+
+    return store.home() / "links-installed"
+
+
+def links_app_path() -> Path:
+    return Path(os.environ.get("WWI_APPS_DIR") or (Path.home() / "Applications")) / "wherewasi.app"
+
+
+def linux_desktop_path() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+    return Path(base) / "applications" / "wherewasi-links.desktop"
+
+
+def _applescript_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def handler_command() -> list:
+    return [sys.executable, "-m", MARK, "_open"]
+
+
+def install_links() -> str:
+    """Register a handler for wwi://go/<session> so links in `wwi ls` jump to the agent's terminal."""
+    import subprocess
+
+    cmd = " ".join(shlex.quote(a) for a in handler_command())
+    if sys.platform == "darwin":
+        if not shutil.which("osacompile"):
+            return "! links: osacompile not found; `wwi go N` still works"
+        import plistlib
+
+        app = links_app_path()
+        app.parent.mkdir(parents=True, exist_ok=True)
+        if app.exists():
+            shutil.rmtree(app)
+        source = ("on open location theURL\n"
+                  f"  do shell script {_applescript_str(cmd + ' ')} & quoted form of theURL\n"
+                  "end open location\n")
+        r = subprocess.run(["osacompile", "-o", str(app), "-e", source], capture_output=True, text=True)
+        if r.returncode != 0:
+            return f"! links: osacompile failed: {r.stderr.strip()}"
+        info_path = app / "Contents" / "Info.plist"
+        with open(info_path, "rb") as f:
+            info = plistlib.load(f)
+        info.update({
+            "CFBundleIdentifier": APP_ID,
+            "CFBundleName": "wherewasi",
+            "LSUIElement": True,
+            "CFBundleURLTypes": [{"CFBundleURLName": "wherewasi link", "CFBundleURLSchemes": ["wwi"]}],
+        })
+        with open(info_path, "wb") as f:
+            plistlib.dump(info, f)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], capture_output=True)
+        if os.path.exists(_LSREGISTER):
+            subprocess.run([_LSREGISTER, "-f", str(app)], capture_output=True)
+        _links_marker().write_text(str(app), "utf-8")
+        return f"+ links: wwi:// opens via {app} (macOS may ask once to let it control your terminal)"
+    if sys.platform.startswith("linux"):
+        p = linux_desktop_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("[Desktop Entry]\nType=Application\nName=wherewasi links\nNoDisplay=true\n"
+                     f"Exec={cmd} %u\nMimeType=x-scheme-handler/wwi;\n", "utf-8")
+        if shutil.which("xdg-mime"):
+            subprocess.run(["xdg-mime", "default", p.name, "x-scheme-handler/wwi"], capture_output=True)
+        _links_marker().write_text(str(p), "utf-8")
+        return f"+ links: wwi:// opens via {p}"
+    return "= links: not supported on this platform; `wwi go N` may still work"
+
+
+def uninstall_links() -> str:
+    removed = []
+    for p in (links_app_path(), linux_desktop_path()):
+        if p.exists():
+            if p.is_dir():
+                import subprocess
+
+                if sys.platform == "darwin" and os.path.exists(_LSREGISTER):
+                    subprocess.run([_LSREGISTER, "-u", str(p)], capture_output=True)
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            removed.append(str(p))
+    marker = _links_marker()
+    if marker.exists():
+        marker.unlink()
+    return f"- links: removed {', '.join(removed)}" if removed else "= links: nothing to remove"

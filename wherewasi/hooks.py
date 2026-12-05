@@ -14,7 +14,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import notify, store
+from . import focus, notify, store
 from .summarize import summarize
 from .text import cap_recent, heuristic_card, read_claude_transcript, strip_codex_context, trunc
 
@@ -25,6 +25,16 @@ def project_name(cwd: str) -> str:
 
 def _sync() -> bool:
     return bool(os.environ.get("WWI_SYNC"))
+
+
+def _term():
+    """Where the agent runs, so `wwi go` can jump there. None (keep the old value) if nothing was found."""
+    if os.environ.get("WWI_NO_TERM"):
+        return None
+    try:
+        return focus.capture() or None
+    except Exception:
+        return None
 
 
 def spawn_worker(key: str, turn: int, do_notify: bool) -> None:
@@ -95,6 +105,7 @@ def handle_claude(payload: dict):
         out = capture_idea_from_prompt(key, base, prompt)
         if out:
             return out
+        base["term"] = _term()  # only after the idea check: an idea never touches the session
         store.append_event({"agent": "claude", "event": event, "key": key})
         store.update_session(
             key,
@@ -103,6 +114,7 @@ def handle_claude(payload: dict):
             incr_turn=True,
         )
         return None
+    base["term"] = _term()
     store.append_event({"agent": "claude", "event": event, "key": key})
     if event == "Stop":
         sess = store.update_session(key, {**base, "status": "idle", "status_since": now, "waiting_reason": ""})
@@ -158,6 +170,7 @@ def handle_codex(payload: dict) -> None:
         "waiting_reason": "",
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
+        "term": _term(),
     }
     if not current.get("rollout_path"):
         fields["rollout_path"] = find_codex_rollout(tid)
