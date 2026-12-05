@@ -1,0 +1,223 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from wherewasi import cli, hooks, install, store, summarize, text  # noqa: E402
+
+
+def write_transcript(path, entries):
+    with open(path, "w", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+
+def user(t):
+    return {"type": "user", "message": {"role": "user", "content": t}}
+
+
+def assistant(*blocks):
+    return {"type": "assistant", "message": {"role": "assistant", "content": list(blocks)}}
+
+
+def run_claude_hook(payload):
+    buf = io.StringIO()
+    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), redirect_stdout(buf):
+        rc = cli.main(["hook", "claude"])
+    return rc, buf.getvalue()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {
+            "WWI_HOME": os.path.join(self.tmp.name, "state"),
+            "WWI_SYNC": "1",
+            "WWI_SUMMARIZER": "heuristic",
+            "WWI_NOTIFY": "off",
+            "CLAUDE_CONFIG_DIR": os.path.join(self.tmp.name, "claude"),
+            "CODEX_HOME": os.path.join(self.tmp.name, "codex"),
+            "NO_COLOR": "1",
+        })
+        self.env.start()
+        os.environ.pop("WWI_INTERNAL", None)
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+
+class ClaudeFlow(Base):
+    def test_prompt_then_stop_with_question(self):
+        tp = os.path.join(self.tmp.name, "t.jsonl")
+        write_transcript(tp, [
+            {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<command-name>/clear"}},
+            user("把止盈改成按 R 倍数计算"),
+            assistant({"type": "tool_use", "name": "Edit", "input": {"file_path": "Core/TrendCheck.swift"}}),
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}},
+            assistant({"type": "text", "text": "已改完 **TrendCheck.swift**，止盈按 R 倍数计算。\n\n下一步要不要也改 Strategy.swift 的回测？\n1. 现在改\n2. 先跑测试"}),
+        ])
+        base = {"session_id": "abc123", "transcript_path": tp, "cwd": "/Users/p/stock_tracking"}
+        rc, out = run_claude_hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "把止盈改成按 R 倍数计算"})
+        self.assertEqual((rc, out), (0, ""))  # UserPromptSubmit stdout would be injected into the prompt
+        sess = store.get_session("claude:abc123")
+        self.assertEqual(sess["status"], "working")
+        self.assertEqual(sess["turn"], 1)
+
+        rc, out = run_claude_hook({**base, "hook_event_name": "Stop"})
+        self.assertEqual((rc, out), (0, ""))
+        sess = store.get_session("claude:abc123")
+        self.assertEqual(sess["status"], "needs_you")
+        self.assertEqual(sess["project"], "stock_tracking")
+        self.assertIn("Strategy.swift", sess["card"]["decide"])
+        self.assertEqual(sess["card"]["options"], ["现在改", "先跑测试"])
+        self.assertIn("TrendCheck.swift", sess["card"]["done"])
+        self.assertEqual(sess["goal"], "把止盈改成按 R 倍数计算")
+
+    def test_notification_then_idle_nag_ignored(self):
+        base = {"session_id": "s1", "cwd": "/x/oura"}
+        run_claude_hook({**base, "hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"})
+        self.assertEqual(store.get_session("claude:s1")["status"], "needs_you")
+        run_claude_hook({**base, "hook_event_name": "Stop"})
+        self.assertEqual(store.get_session("claude:s1")["status"], "idle")
+        run_claude_hook({**base, "hook_event_name": "Notification", "message": "Claude is waiting for your input",
+                         "notification_type": "idle_prompt"})
+        self.assertEqual(store.get_session("claude:s1")["status"], "idle")
+
+    def test_garbage_input_never_fails(self):
+        with mock.patch.object(sys, "stdin", io.StringIO("not json")), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["hook", "claude"]), 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue((store.home() / "error.log").exists())
+
+    def test_internal_runs_are_ignored(self):
+        with mock.patch.dict(os.environ, {"WWI_INTERNAL": "1"}):
+            run_claude_hook({"session_id": "s2", "cwd": "/x", "hook_event_name": "UserPromptSubmit", "prompt": "hi"})
+        self.assertIsNone(store.get_session("claude:s2"))
+
+
+class CodexFlow(Base):
+    def payload(self, msg, user_msg="检查是否存在两个版本"):
+        return json.dumps({
+            "type": "agent-turn-complete", "thread-id": "019aa2d1", "turn-id": "0",
+            "cwd": "/Users/p/oura",
+            "input-messages": ["<environment_context>cwd stuff</environment_context>" + user_msg],
+            "last-assistant-message": msg,
+        }, ensure_ascii=False)
+
+    def test_question_detected(self):
+        msg = "现有代码已有睡眠日记。\n这半年有没有便血或黑便、明显体重下降？\n- 没有这些情况\n- 有其中一种或多种\n- 不确定"
+        self.assertEqual(cli.main(["hook", "codex", self.payload(msg)]), 0)
+        sess = store.get_session("codex:019aa2d1")
+        self.assertEqual(sess["status"], "needs_you")
+        self.assertEqual(sess["goal"], "检查是否存在两个版本")
+        self.assertEqual(len(sess["card"]["options"]), 3)
+
+    def test_done_turn_and_goal_kept(self):
+        cli.main(["hook", "codex", self.payload("All 47 tests now pass.")])
+        cli.main(["hook", "codex", self.payload("Added the weekly summary view.", "now add weekly summary")])
+        sess = store.get_session("codex:019aa2d1")
+        self.assertEqual(sess["status"], "idle")
+        self.assertEqual(sess["turn"], 2)
+        self.assertEqual(sess["goal"], "检查是否存在两个版本")
+        self.assertEqual(sess["card"]["done"], "Added the weekly summary view.")
+        self.assertEqual(len(sess["recent"]), 4)
+
+    def test_stale_worker_is_discarded(self):
+        cli.main(["hook", "codex", self.payload("first")])
+        store.update_session("codex:019aa2d1", incr_turn=True)
+        hooks.work("codex:019aa2d1", 1, False)  # turn 1 is stale now
+        self.assertEqual(store.get_session("codex:019aa2d1")["card"]["done"], "first")
+
+
+class Summarizer(Base):
+    def test_parse_noisy_output(self):
+        card = summarize.parse_card('Sure!\n```json\n{"goal":"g","done":"d","blocked":"","decide":"q?","options":["a","b"]}\n```')
+        self.assertEqual(card["decide"], "q?")
+        self.assertEqual(card["options"], ["a", "b"])
+        self.assertIsNone(summarize.parse_card("no json here"))
+
+    def test_model_card_replaces_heuristic(self):
+        fake = {"goal": "G", "done": "D", "blocked": "", "decide": "", "options": []}
+        with mock.patch.object(hooks, "summarize", return_value=(fake, "anthropic")):
+            cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "t9", "cwd": "/a/b",
+                                                   "input-messages": ["x"], "last-assistant-message": "Should I continue?"})])
+        sess = store.get_session("codex:t9")
+        self.assertEqual(sess["card_source"], "anthropic")
+        self.assertEqual(sess["status"], "idle")
+
+
+class Install(Base):
+    def test_claude_install_is_idempotent_and_reversible(self):
+        p = install.claude_settings_path()
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "afplay x"}]}]}}))
+        self.assertTrue(install.install_claude().startswith("+"))
+        self.assertTrue(install.install_claude().startswith("="))
+        data = json.loads(p.read_text())
+        self.assertEqual(len(data["hooks"]["Stop"]), 2)
+        self.assertIn("Notification", data["hooks"])
+        install.uninstall_claude()
+        self.assertEqual(json.loads(p.read_text()),
+                         {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "afplay x"}]}]}})
+
+    def test_codex_fresh_install_goes_above_tables(self):
+        p = install.codex_config_path()
+        p.parent.mkdir(parents=True)
+        p.write_text('model = "gpt-6"\n\n[tui]\nnotifications = true\n')
+        install.install_codex()
+        lines = p.read_text().splitlines()
+        self.assertTrue(any(l.startswith("notify = [") for l in lines[: lines.index("[tui]")]))
+        install.uninstall_codex()
+        self.assertEqual(p.read_text(), 'model = "gpt-6"\n\n[tui]\nnotifications = true\n')
+
+    def test_codex_existing_notify_is_chained(self):
+        p = install.codex_config_path()
+        p.parent.mkdir(parents=True)
+        p.write_text('notify = ["bash", "/home/me/notify.sh"]\n')
+        self.assertIn("wrapped", install.install_codex())
+        self.assertIn('"--chain", "bash", "/home/me/notify.sh"]', p.read_text())
+        install.uninstall_codex()
+        self.assertEqual(p.read_text(), 'notify = ["bash", "/home/me/notify.sh"]\n')
+
+
+class Cli(Base):
+    def test_ls_and_show(self):
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "aa", "cwd": "/p/oura",
+                                               "input-messages": ["加睡眠目标"], "last-assistant-message": "要不要先做数据时效修正？"})])
+        run_claude_hook({"session_id": "bb", "cwd": "/p/stock_tracking", "hook_event_name": "UserPromptSubmit",
+                         "prompt": "改 Strategy.swift"})
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["ls"])
+        lines = out.getvalue().splitlines()
+        self.assertIn("WAITING", lines[1])
+        self.assertIn("oura", lines[1])
+        self.assertIn("RUNNING", lines[2])
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "1"])
+        self.assertIn("要你决定", out.getvalue())
+
+    def test_note_uses_cwd(self):
+        cwd = os.getcwd()
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "n1", "cwd": cwd,
+                                               "input-messages": ["x"], "last-assistant-message": "done"})])
+        with redirect_stdout(io.StringIO()):
+            cli.main(["note", "回来先跑测试"])
+        self.assertEqual(store.get_session("codex:n1")["note"], "回来先跑测试")
+
+    def test_fit_handles_wide_chars(self):
+        self.assertEqual(text.display_width(text.fit("睡眠目标睡眠目标", 9)), 9)
+        self.assertEqual(text.fit("abc", 5), "abc  ")
+
+
+if __name__ == "__main__":
+    unittest.main()

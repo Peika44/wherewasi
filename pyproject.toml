@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wherewasi"
+version = "0.1.0"
+description = "One inbox for all your coding agents, with a 'where was I' card for each"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+keywords = ["claude-code", "codex", "agents", "productivity", "context-switching"]
+classifiers = [
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+wwi = "wherewasi.cli:main"
+
+[tool.setuptools]
+packages = ["wherewasi"]
