@@ -52,6 +52,11 @@ class Base(unittest.TestCase):
         })
         self.env.start()
         os.environ.pop("WWI_INTERNAL", None)
+        # Codex threads without a rollout are ignored (background model calls): give each thread a terminal one.
+        self.auto_rollout = mock.patch.object(hooks, "find_codex_rollout",
+                                              side_effect=lambda tid: hooks_find(tid) or codex_rollout(tid))
+        self.auto_rollout.start()
+        self.addCleanup(mock.patch.stopall)
 
     def tearDown(self):
         self.env.stop()
@@ -350,6 +355,95 @@ class Go(Base):
             self.assertEqual(cli.main(["_open", focus.url_for("claude:g1")]), 0)
             self.assertEqual(cli.main(["_open", focus.url_for("claude:nope")]), 1)
         self.assertEqual(f.call_count, 2)
+
+
+class CodexClients(Base):
+    """Only terminal Codex counts: not the Desktop app (ChatGPT), not its background model calls."""
+
+    def setUp(self):
+        super().setUp()
+        self.auto_rollout.stop()  # these tests decide which rollout exists
+
+    def turn(self, tid, chain_to=None):
+        payload = json.dumps({"type": "agent-turn-complete", "thread-id": tid, "cwd": "/p/oura",
+                              "input-messages": ["hi"], "last-assistant-message": "Done. Want the weekly view too?"})
+        argv = ["hook", "codex"] + (["--chain", "/bin/notify-old"] if chain_to else []) + [payload]
+        with mock.patch.object(hooks.subprocess, "Popen") as popen, \
+                mock.patch.object(notify, "for_session") as told:
+            cli.main(argv)
+        chained = [c for c in popen.call_args_list if c[0][0][0] == "/bin/notify-old"]
+        return told.called, bool(chained)
+
+    def test_no_rollout_is_ignored_but_chained(self):
+        told, chained = self.turn("bg1", chain_to=True)
+        self.assertIsNone(store.get_session("codex:bg1"))
+        self.assertFalse(told)
+        self.assertTrue(chained)
+
+    def test_desktop_app_is_ignored_and_forgotten(self):
+        store.update_session("codex:d1", {"agent": "codex", "project": "ji", "status": "idle"})
+        codex_rollout("d1", originator="Codex Desktop")
+        told, chained = self.turn("d1", chain_to=True)
+        self.assertIsNone(store.get_session("codex:d1"))
+        self.assertFalse(told)
+        self.assertTrue(chained)
+
+    def test_terminal_codex_still_counts(self):
+        path = codex_rollout("t1", originator="codex-tui")
+        told, _ = self.turn("t1")
+        self.assertTrue(told)
+        self.assertEqual(store.get_session("codex:t1")["rollout_path"], path)
+
+    def test_unreadable_rollout_is_not_ignored(self):
+        codex_rollout("u1", first_line="{not json")
+        told, _ = self.turn("u1")
+        self.assertTrue(told)
+        self.assertIsNotNone(store.get_session("codex:u1"))
+
+
+class Headline(Base):
+    def test_chinese_conversation(self):
+        sess = {"key": "codex:a", "agent": "codex", "project": "stock_tracking", "status": "needs_you",
+                "card": {"decide": "要不要顺便把上个月的数据补上？"}}
+        self.assertEqual(notify.headline(sess), ("Codex 在等你", "stock_tracking"))
+        sess["status"] = "idle"
+        self.assertEqual(notify.headline(sess)[0], "Codex 轮到你")
+
+    def test_english_conversation(self):
+        sess = {"key": "claude:a", "agent": "claude", "project": "oura", "status": "idle",
+                "card": {"done": "Added the weekly view."}}
+        self.assertEqual(notify.headline(sess), ("Claude · your turn", "oura"))
+        with mock.patch.dict(os.environ, {"WWI_LANG": "zh"}):
+            self.assertEqual(notify.headline(sess)[0], "Claude 轮到你")
+
+    def test_subtitle_tells_sessions_of_a_project_apart(self):
+        store.update_session("codex:b", {"key": "codex:b", "agent": "codex", "project": "app", "status": "idle",
+                                         "branch": "main"})
+        sess = {"key": "codex:a", "agent": "codex", "project": "app", "status": "needs_you", "branch": "feat-x"}
+        self.assertEqual(notify.headline(sess)[1], "app feat-x")
+        store.update_session("codex:b", {"status": "ended"})
+        self.assertEqual(notify.headline(sess)[1], "app")
+
+    def test_desktop_notification_uses_it(self):
+        sess = {"key": "codex:a", "agent": "codex", "project": "oura", "status": "needs_you",
+                "card": {"decide": "-x 有没有便血？"}}
+        with mock.patch.dict(os.environ, {"WWI_NOTIFY": "all"}), \
+                mock.patch.object(notify, "send") as send:
+            notify.for_session(sess)
+        send.assert_called_once_with("Codex 在等你", "-x 有没有便血？", "codex:a", "oura")
+
+    def test_terminal_notifier_and_osascript_get_a_subtitle(self):
+        with mock.patch.object(notify.sys, "platform", "darwin"), \
+                mock.patch.object(notify, "_terminal_notifier", return_value="/usr/local/bin/terminal-notifier"), \
+                mock.patch.object(notify.subprocess, "Popen") as popen:
+            notify.send("Codex 在等你", "body", "codex:a", "-weird [project]")
+        cmd = popen.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("-subtitle") + 1], "\u200b-weird [project]")
+        with mock.patch.object(notify.sys, "platform", "darwin"), \
+                mock.patch.object(notify, "_terminal_notifier", return_value=None), \
+                mock.patch.object(notify.subprocess, "Popen") as popen:
+            notify.send("Codex 在等你", "body", "codex:a", 'say "hi"')
+        self.assertIn('subtitle "say \\"hi\\""', popen.call_args[0][0][2])
 
 
 class Notify(Base):
@@ -907,6 +1001,19 @@ class StdlibOnly(unittest.TestCase):
                 "print(sorted(m for m in sys.modules if m.split('.')[0] in ('textual', 'rich')))")
         out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
         self.assertEqual(out.stdout.strip(), "[]")
+
+
+hooks_find = hooks.find_codex_rollout
+
+
+def codex_rollout(tid, originator="codex-tui", first_line=None):
+    """A rollout file for a Codex thread, as Codex writes it: session_meta first."""
+    folder = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "06"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-2026-12-06T10-00-00-{tid}.jsonl"
+    meta = {"type": "session_meta", "payload": {"id": tid, "originator": originator, "cwd": "/p"}}
+    path.write_text((first_line if first_line is not None else json.dumps(meta)) + "\n")
+    return str(path)
 
 
 def codex_turn(tid, cwd, ask, prompt="加睡眠目标"):

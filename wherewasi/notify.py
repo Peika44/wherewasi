@@ -19,7 +19,7 @@ import time
 import urllib.request
 
 from . import focus, i18n, store
-from .text import trunc
+from .text import has_cjk, trunc
 
 PUSH_GAP = 60  # seconds between two pushes for one session
 
@@ -40,26 +40,62 @@ def click_action(key: str) -> list:
     return ["-execute", cmd]
 
 
-def send(title: str, body: str, key: str = "") -> None:
+def send(title: str, body: str, key: str = "", subtitle: str = "") -> None:
     try:
-        title, body = trunc(title, 80), trunc(body, 180)
+        title, body, subtitle = trunc(title, 80), trunc(body, 180), trunc(subtitle, 80)
         tn = _terminal_notifier() if sys.platform == "darwin" else None
         if tn:
             # a leading - or [ is read as an option by terminal-notifier
             safe = (lambda s: "\u200b" + s if s and s[0] in "-[" else s)
             cmd = [tn, "-title", safe(title), "-message", safe(body) or " ", "-sound", "Glass"]
+            if subtitle:
+                cmd += ["-subtitle", safe(subtitle)]
             if key:
                 cmd += ["-group", key] + click_action(key)
         elif sys.platform == "darwin":
-            script = f'display notification "{_esc(body)}" with title "{_esc(title)}" sound name "Glass"'
+            extra = f' subtitle "{_esc(subtitle)}"' if subtitle else ""
+            script = f'display notification "{_esc(body)}" with title "{_esc(title)}"{extra} sound name "Glass"'
             cmd = ["osascript", "-e", script]
         elif shutil.which("notify-send"):
-            cmd = ["notify-send", title, body]
+            cmd = ["notify-send", f"{title} · {subtitle}" if subtitle else title, body]
         else:
             return
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         store.log_error("notify")
+
+
+AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
+
+
+def headline(sess: dict):
+    """(title, subtitle) of a desktop notification: "Codex 在等你" over "stock_tracking feat-x".
+    The status word is in the conversation's language when it has Chinese, else in wherewasi's (`lang`)."""
+    card = sess.get("card") or {}
+    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
+    words = i18n.STATUS["zh" if zh else i18n.lang()]
+    status = sess.get("status")
+    word = words.get(status) or words["idle"]
+    agent = sess.get("agent") or "?"
+    name = AGENT_NAMES.get(agent, agent)
+    title = f"{name} {word}" if zh or i18n.lang() == "zh" else f"{name} · {word.lower()}"
+    return title, project_label(sess)
+
+
+def project_label(sess: dict) -> str:
+    """The project, with the tag `wwi ls` would give it when other open sessions share the project."""
+    project = sess.get("project") or "?"
+    try:
+        from . import cli  # late: cli imports this module
+        rows = [("", s) for s in store.load_sessions().values()
+                if s.get("project") == sess.get("project") and s.get("status") != "ended"
+                and s.get("key") != sess.get("key")]
+        rows.append(("", sess))
+        tag = cli.project_tags(rows).get(sess.get("key"), "")
+        return f"{project} {tag}" if tag else project
+    except Exception:
+        store.log_error("notify label")
+        return project
 
 
 def for_session(sess: dict, in_hook: bool = False) -> None:
@@ -72,9 +108,9 @@ def for_session(sess: dict, in_hook: bool = False) -> None:
     backends = cfg.get("notify_backends") or ["desktop"]
     if "desktop" in backends:
         card = sess.get("card") or {}
-        title = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {i18n.phrase(status)}"
+        title, subtitle = headline(sess)
         body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or "finished a turn"
-        send(title, body, sess.get("key", ""))
+        send(title, body, sess.get("key", ""), subtitle)
     if "ntfy" in backends and cfg.get("ntfy_topic"):
         if in_hook and not os.environ.get("WWI_SYNC"):
             push_later(sess.get("key", ""))
