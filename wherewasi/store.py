@@ -172,7 +172,7 @@ def log_error(where: str) -> None:
 
 
 def load_config() -> dict:
-    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto",
+    cfg = {"summarizer": "heuristic", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto",
            "notify_backends": ["desktop"], "ntfy_server": "https://ntfy.sh", "ntfy_topic": "", "ntfy_token": "",
            "ntfy_detail": "minimal"}
     cfg.update(_config_file())
@@ -207,9 +207,12 @@ def save_config(updates: dict) -> dict:
     return data
 
 
-def claim_push(key: str, signature: str, now: float, min_gap: float) -> bool:
-    """May this session be pushed now? Only when what it says changed, and not twice within min_gap seconds.
-    Claiming records it, so two processes can't both push the same thing."""
+def claim_push(key: str, signature: str, now: float, min_gap: float):
+    """Lease a changed push, returning an ownership token or None.
+
+    Successful deliveries are deduplicated and rate limited. A 30-second lease
+    excludes concurrent senders while allowing recovery if a worker crashes.
+    """
     with locked():
         p = home() / "pushed.json"
         try:
@@ -217,11 +220,38 @@ def claim_push(key: str, signature: str, now: float, min_gap: float) -> bool:
         except Exception:
             state = {}
         last = state.get(key) or {}
-        if last.get("sig") == signature or now - last.get("at", 0) < min_gap:
-            return False
-        state[key] = {"sig": signature, "at": now}
-        state = {k: v for k, v in state.items() if now - v.get("at", 0) < RETENTION_DAYS * 86400}
+        if (last.get("sig") == signature or now - last.get("at", 0) < min_gap
+                or now - last.get("pending_at", 0) < 30):
+            return None
+        import uuid
+        token = uuid.uuid4().hex
+        state[key] = {**last, "pending": token, "pending_at": now}
+        state = {k: v for k, v in state.items() if now - max(v.get("at", 0), v.get("pending_at", 0)) < RETENTION_DAYS * 86400}
         tmp = p.with_name(p.name + ".tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
         os.replace(tmp, p)
-        return True
+        return token
+
+
+def finish_push(key: str, token: str, signature: str, now: float, success: bool) -> None:
+    """Commit a delivered notification, or release a failed attempt for retry.
+
+    The token prevents a timed-out worker from completing another worker's lease.
+    """
+    with locked():
+        p = home() / "pushed.json"
+        try:
+            state = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return
+        last = state.get(key) or {}
+        if last.get("pending") != token:
+            return
+        last.pop("pending", None)
+        last.pop("pending_at", None)
+        if success:
+            last.update(sig=signature, at=now)
+        state[key] = last
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+        os.replace(tmp, p)

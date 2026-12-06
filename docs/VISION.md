@@ -67,18 +67,18 @@ machine, and check on them from a laptop or a phone.
 
 ## Current priorities (December 2026)
 
-1. **Use it for real before adding more.** Run it on the Mac mini for a week. Verify the paths only tested
-   with mocks: tmux jumps, real ntfy pushes, scanning the QR code, `wwi://` links, the Codex notify chain.
-   Judge ten real cards: is a glance enough to resume? Catch friction with `++`.
-2. **0.2.0.** Bump the version, add a CHANGELOG and a tag. Put a one-line pitch, the `wwi watch` screenshot and
-   a three-line install at the top of the README. Use `claude remote-control` in the docs. Decide whether the
-   curses panel stays (two panels double every UI change). Check the PyPI name before publishing.
-3. **Next features, in order:**
-   1. See Codex questions asked in the middle of a turn (Codex lifecycle hooks). This was the original pain.
-   2. Usage-limit tracking: a `limited` status and a push when the limit resets.
-   3. Answer from the inbox or the phone: pick an option on the card and wherewasi types it into the agent's
-      tmux pane, after checking the screen still shows that question.
-4. **Later:** `wwi serve`, a menu-bar app, Gemini CLI and OpenCode, `wwi task` as an optional module.
+Implementation checklist and verification results: [Community alpha plan](COMMUNITY_ALPHA.md).
+
+1. **Reliability before features.** Correct missed notifications, failed-delivery deduplication,
+   default model opt-in, and same-name project isolation. Add regression tests.
+2. **Make failures diagnosable.** Add `wwi doctor`, distinguish inferred status from observed events,
+   and support deferred delivery/retries without keeping hooks waiting.
+3. **Small community alpha.** Recruit 5–10 developers using multiple agents. Validate installation,
+   real terminal jumps, notifications, card accuracy and next-day use over a week.
+4. **Release readiness.** Add contribution guidance, changelog, issue templates, a tested compatibility
+   matrix and package-install CI. Freeze the curses panel while evaluating whether to retain it.
+5. **After validation.** Evaluate Codex mid-turn events, usage-limit reminders and answering from the
+   inbox. Defer extra UIs, agent integrations and orchestration until user evidence justifies them.
 
 ---
 
@@ -91,5 +91,5 @@ wherewasi 帮一个人同时管好几个 coding agent，只回答三个问题：
 - **不做**：agent 运行平台、手机上的远程终端。这些交给现有工具。
 - **边界**：`wwi task` 流水线先用 skill 验证，真要做就做成可选模块；`wwi serve` 可以做，但发 prompt 必须走私有网络并加认证。
 
-加新功能前，先过一遍上面的检查清单。当前优先级是：先在 mini 上真实使用一周，然后发 0.2.0，再按顺序做
-Codex 中途提问、额度恢复提醒、从收件箱或手机直接回答。
+加新功能前，先过一遍上面的检查清单。当前优先级是：先修可靠性和默认隐私，再补诊断能力，邀请少量用户真实试用一周。
+执行清单见 [社区 alpha 计划](COMMUNITY_ALPHA.md)，之后再决定版本发布和功能扩展。

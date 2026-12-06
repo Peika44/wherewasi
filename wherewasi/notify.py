@@ -150,12 +150,19 @@ def push_session(sess: dict, cfg=None) -> bool:
         if status not in ("needs_you", "idle"):
             return False
         decide = (sess.get("card") or {}).get("decide") or sess.get("waiting_reason") or ""
-        if not store.claim_push(sess["key"], f"{status}|{decide}", time.time(), PUSH_GAP):
+        signature = f"{status}|{decide}"
+        token = store.claim_push(sess["key"], signature, time.time(), PUSH_GAP)
+        if not token:
             return False
         title, body = push_message(sess, cfg.get("ntfy_detail", "minimal"))
         priority = "high" if status == "needs_you" else "default"
         tags = ["warning" if status == "needs_you" else "white_check_mark", str(sess.get("agent") or "agent")]
-        return ntfy_post(cfg, title, body, priority, tags) is None
+        success = False
+        try:
+            success = ntfy_post(cfg, title, body, priority, tags) is None
+            return success
+        finally:
+            store.finish_push(sess["key"], token, signature, time.time(), success)
     except Exception:
         store.log_error("push")
         return False

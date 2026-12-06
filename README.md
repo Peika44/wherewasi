@@ -9,13 +9,13 @@ handles all three:
 
 - **It tells you when an agent needs you.** It uses the hooks that Claude Code and Codex already have, so
   you don't have to keep checking each terminal.
-- **It tells you where you left off.** Each time an agent stops, a small model reads the last part of the
-  conversation and writes a four-line card: the goal, what the agent just did, what it's stuck on, and the
+- **It tells you where you left off.** Each time an agent stops, it builds a local heuristic card.
+  An optional small model can read the last part of the conversation to improve the card: the goal, what the agent just did, what it's stuck on, and the
   decision it needs from you, with the options.
 - **It keeps your stray ideas.** Type `++ idea` in Claude Code, or run `wwi idea "…"` anywhere. The idea
   waits on the right project's card.
 
-Scope and priorities: [docs/VISION.md](docs/VISION.md)
+Scope and priorities: [docs/VISION.md](docs/VISION.md) · [Community alpha plan](docs/COMMUNITY_ALPHA.md)
 
 ```
 $ wwi
@@ -157,7 +157,7 @@ Codex ─────── notify (agent-turn-complete) ───────�
 
 - Hooks return in about 0.1 s and print nothing. The card is built by a detached worker.
 - The worker writes a heuristic card right away by reading the last agent message for a question and its
-  options. A model card replaces it a few seconds later.
+  options. If you enable a model, its card replaces it a few seconds later.
 - If you've moved on before the card is ready (you sent a new prompt, or the agent finished another turn),
   the stale card is dropped.
 
@@ -194,7 +194,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 
 | key | env | default | |
 |---|---|---|---|
-| `summarizer` | `WWI_SUMMARIZER` | `auto` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
+| `summarizer` | `WWI_SUMMARIZER` | `heuristic` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
 | `model` | `WWI_MODEL` | `claude-haiku-5-5` | The model for the `anthropic` backend. |
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
 | `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
@@ -203,9 +203,18 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
-**Privacy:** state stays on your machine in `~/.wherewasi`. The only data that leaves it is the last ~12k
-characters of a conversation, sent to the summarizer you picked. Use `heuristic` to send nothing. With
-`claude-cli`, each card shows up as a short session in Claude Code's history.
+**Privacy:** summarization defaults to `heuristic`, which makes no model requests, even if an API key or
+Claude CLI is available. State stays in `~/.wherewasi`. To opt into model summaries, set `summarizer` in
+`~/.wherewasi/config.json` to `anthropic`, `claude-cli`, or `auto`; existing explicit settings are preserved.
+These backends send the session goal and roughly the last 12k characters of conversation to the selected
+provider. `anthropic` uses your API key and API billing; `claude-cli` uses your Claude Code account and
+creates a short session in its history. Explicit `auto` selects an available backend; it is not offline mode.
+Phone push is separately opt-in: `minimal` sends project/agent metadata, and `full` also sends the question
+and options to your configured ntfy server.
+
+Cards separate projects by their canonical directory path, so folders with the same name do not share
+ideas. Worktrees remain separate. Old ideas without a directory remain available in `wwi ideas` but cannot
+be safely assigned to a project card. `wwi ideas -p NAME` remains a name-based search across directories.
 
 ## Known gaps
 
@@ -227,7 +236,7 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 ## 中文说明
 
 同时开好几个 coding agent 时，切到一个就容易忘了另一个，切回去还要想半天。wherewasi 用 Claude Code
-和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"：目标、刚做完什么、
+和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"（默认本地规则，可主动启用模型摘要）：目标、刚做完什么、
 卡在哪、要你决定什么（带选项）。安装方法是先 `pipx install git+https://github.com/Peika44/wherewasi`，
 再运行 `wwi install`。之后输入 `wwi` 打开收件箱，`wwi show 1` 查看卡片，`wwi note "…"` 给自己留言。
 
