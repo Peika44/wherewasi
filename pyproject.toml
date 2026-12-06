@@ -9,7 +9,7 @@ description = "One inbox for all your coding agents, with a 'where was I' card f
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["textual>=8.0"]
 keywords = ["claude-code", "codex", "agents", "productivity", "context-switching"]
 classifiers = [
   "Environment :: Console",

@@ -89,7 +89,7 @@ becomes reachable after its next prompt.
 
 ## Install
 
-Requires Python 3.9+ and no other dependencies. Works on macOS and Linux.
+Requires Python 3.9+. The only dependency is Textual, for `wwi watch`; the hooks use just the standard library. Works on macOS and Linux.
 
 ```bash
 pipx install git+https://github.com/Peika44/wherewasi
@@ -113,7 +113,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
-| `wwi watch` | The inbox as a live panel for a spare pane: arrows to pick, Enter to jump, space for the card, `i` for an idea. |
+| `wwi watch` | The inbox as a live panel for a spare pane: arrows or the mouse to pick, Enter or double-click to jump, `i` for an idea. |
 | `wwi clear --older-than 1` | Forget old sessions. |
 
 When an agent needs you, a desktop notification tells you which project and what it's asking. On macOS,
@@ -124,17 +124,15 @@ terminal.
 
 `wwi watch` keeps the inbox open and live, in a tmux split or a spare window:
 
-```
- wherewasi                                                    💡 3 ideas
- ▶ 1  WAITING     3m  codex  oura            这半年有没有便血或黑便？
-   2  YOUR TURN   1m  claude stock_tracking  改完 TrendCheck.swift 的止盈计算
-   3  RUNNING    12s  claude blog            … 把 RSS 改成全文输出
+![wwi watch: sessions grouped by status on the left, the selected session's card on the right](docs/watch.svg)
 
- ↑↓ select  ⏎ jump  space card  i idea  a all  q quit
-```
+Sessions waiting on you are on the left, grouped by status. The selected session's card is on the right.
+Click a row to select it and double-click it to jump to that agent, or use the keys in the bottom bar.
+`1`–`9` jump straight to that row. `i` files an idea under the selected session's project, and `a` also shows
+ended and old sessions. Below 100 columns the card goes under the list.
 
-`1`–`9` jump straight to that row. `i` files the idea under the selected session's project.
-`wwi watch --plain` just reprints `wwi ls` instead.
+The panel uses [Textual](https://textual.textualize.io); nothing else in wherewasi does. `wwi watch --plain`
+is a lighter curses version of the same panel.
 
 ## How it works
 
@@ -200,7 +198,7 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类，并记下你当时在做什么。切回那个项目时，
 想法会显示在卡片上。用 `wwi ideas` 查看全部想法。
 
-`wwi watch` 是一个实时面板：上下键选择，回车跳到那个 agent 的终端，空格看卡片，`i` 记想法。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
+`wwi watch` 是一个实时面板（Textual）：左边按状态分组列出会话，右边是选中会话的卡片。上下键或鼠标选择，回车或双击跳到那个 agent 的终端，空格把卡片全屏，`i` 记想法。`wwi watch --plain` 是更轻的 curses 版本。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
 
 想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
 

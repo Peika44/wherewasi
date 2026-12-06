@@ -148,47 +148,64 @@ def _resolve(target):
     return None, None
 
 
+def card_view(st: str, sess: dict) -> dict:
+    """What a card says, for `wwi show` and `wwi watch`: labels in the session's language, the rows that have values."""
+    card = sess.get("card") or {}
+    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
+    L = (dict(goal="目标", done="刚做完", blocked="卡在", decide="要你决定", note="你的笔记", asked="你上次说",
+              ideas="这个项目的想法")
+         if zh else dict(goal="Goal", done="Just did", blocked="Stuck on", decide="You decide", note="Your note",
+                         asked="You last said", ideas="Ideas for this project"))
+    goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
+    last = user_text(sess, "last_user")
+    rows = [(k, L[k], v) for k, v in (
+        ("goal", goal),
+        ("asked", last if last not in (goal, user_text(sess, "goal")) else ""),
+        ("done", card.get("done")),
+        ("blocked", card.get("blocked") or sess.get("waiting_reason")),
+    ) if v]
+    return {
+        "zh": zh, "labels": L, "rows": rows,
+        "decide": card.get("decide") or "", "options": list(card.get("options") or []),
+        "note": sess.get("note") or "", "note_ago": ago(sess.get("note_at")),
+        "ideas": open_ideas(sess.get("project")),
+        "project": sess.get("project") or "?", "agent": sess.get("agent") or "?", "cwd": sess.get("cwd") or "",
+        "status": st, "ago": ago(sess.get("status_since")), "source": sess.get("card_source", "-"), "key": sess["key"],
+    }
+
+
 def cmd_show(args) -> int:
     st, sess = _resolve(args.target)
     if not sess:
         print("No such session. `wwi ls` lists them.")
         return 1
-    card = sess.get("card") or {}
-    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
-    L = (dict(goal="目标", done="刚做完", blocked="卡在", decide="要你决定", note="你的笔记", asked="你上次说")
-         if zh else dict(goal="Goal", done="Just did", blocked="Stuck on", decide="You decide", note="Your note",
-                         asked="You last said"))
-    title = _color(f"{sess.get('project')} · {sess.get('agent')} · {LABEL.get(st, st)} ({ago(sess.get('status_since'))})",
-                   COLOR.get(st, "1"))
+    v = card_view(st, sess)
+    L = v["labels"]
+    title = _color(f"{v['project']} · {v['agent']} · {LABEL.get(st, st)} ({v['ago']})", COLOR.get(st, "1"))
     if focus.links_enabled() and sess.get("term"):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
-    print(_dim(sess.get("cwd", "")))
+    print(_dim(v["cwd"]))
     print()
-    pad = 10 if zh else 13
+    pad = 10 if v["zh"] else 13
 
     def row(label, value):
         if value:
             print(f"{fit(label, pad)}{value}")
 
-    goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
-    row(L["goal"], goal)
-    last = user_text(sess, "last_user")
-    row(L["asked"], last if last not in (goal, user_text(sess, "goal")) else "")
-    row(L["done"], card.get("done"))
-    row(L["blocked"], card.get("blocked") or sess.get("waiting_reason"))
-    row(L["decide"], card.get("decide"))
-    for i, opt in enumerate(card.get("options") or [], 1):
+    for _, label, value in v["rows"]:
+        row(label, value)
+    row(L["decide"], v["decide"])
+    for i, opt in enumerate(v["options"], 1):
         print(f"{' ' * pad}  {i}) {opt}")
-    if sess.get("note"):
-        row(L["note"], f"{sess['note']}  {_dim('(' + ago(sess.get('note_at')) + ' ago)')}")
-    ideas = open_ideas(sess.get("project"))
-    if ideas:
+    if v["note"]:
+        row(L["note"], f"{v['note']}  {_dim('(' + v['note_ago'] + ' ago)')}")
+    if v["ideas"]:
         print()
-        print(f"💡 {'这个项目的想法' if zh else 'Ideas for this project'}")
-        print_ideas(ideas, show_project=False)
+        print(f"💡 {L['ideas']}")
+        print_ideas(v["ideas"], show_project=False)
     print()
-    print(_dim(f"card: {sess.get('card_source', '-')} · session {sess['key']}"))
+    print(_dim(f"card: {v['source']} · session {v['key']}"))
     return 0
 
 
@@ -312,16 +329,23 @@ def cmd_ideas(args) -> int:
 
 
 def cmd_watch(args) -> int:
-    if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
-        try:
-            from . import tui
-
-            return tui.run(args.interval, args.all)
-        except ImportError:  # no curses (Windows): fall back to the plain loop
-            pass
-        except KeyboardInterrupt:
-            return 0
+    """The Textual panel; --plain (or no Textual) the curses one; not a terminal, a reprinting `wwi ls`."""
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
     try:
+        if interactive and not args.plain:
+            try:
+                from . import app
+            except ImportError:
+                app = None
+            if app:
+                return app.run(args.interval, args.all)
+        if interactive:
+            try:
+                from . import tui
+
+                return tui.run(args.interval, args.all)
+            except ImportError:  # no curses (Windows): fall back to the plain loop
+                pass
         while True:
             print("\033[2J\033[H", end="")
             cmd_ls(args)
@@ -412,7 +436,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("watch", help="the inbox as a live panel: arrows to pick, Enter to jump, i for an idea")
     s.add_argument("-a", "--all", action="store_true")
     s.add_argument("-n", "--interval", type=float, default=2.0)
-    s.add_argument("--plain", action="store_true", help="just reprint `wwi ls` every few seconds")
+    s.add_argument("--plain", action="store_true", help="the simpler curses panel (no Textual)")
     s.set_defaults(func=cmd_watch)
 
     for name, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):

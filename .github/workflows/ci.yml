@@ -13,4 +13,4 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: curl -LsSf https://astral.sh/uv/install.sh | sh
-      - run: ~/.local/bin/uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -v
+      - run: ~/.local/bin/uv run --no-project --with textual --python ${{ matrix.python }} python -m unittest discover -s tests -v

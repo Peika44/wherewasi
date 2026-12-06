@@ -568,5 +568,145 @@ class CursesPanel(Base):
         self.assertEqual(text.clip("a  b", 6), "a  b  ")
 
 
+try:
+    import textual  # noqa: F401
+    HAVE_TEXTUAL = True
+except ImportError:
+    HAVE_TEXTUAL = False
+
+
+class StdlibOnly(unittest.TestCase):
+    def test_hooks_and_cli_do_not_load_textual(self):
+        import subprocess
+
+        code = ("import sys; import wherewasi.hooks, wherewasi.cli, wherewasi.tui; "
+                "print(sorted(m for m in sys.modules if m.split('.')[0] in ('textual', 'rich')))")
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout.strip(), "[]")
+
+
+def codex_turn(tid, cwd, ask, prompt="加睡眠目标"):
+    cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": tid, "cwd": cwd,
+                                           "input-messages": [prompt], "last-assistant-message": ask})])
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TextualPanel(Base):
+    def setUp(self):
+        super().setUp()
+        codex_turn("aa", "/p/睡眠追踪", "要不要先做周报？\n1. 现在做\n2. 下周再说")
+        codex_turn("bb", "/p/web", "done.")
+        from wherewasi import app
+
+        self.app_mod = app
+
+    def run_app(self, body, size=(120, 30)):
+        import asyncio
+
+        async def go():
+            a = self.app_mod.WatchApp(interval=60)
+            async with a.run_test(size=size) as pilot:
+                await pilot.pause(0.2)
+                await body(a, a.inbox, pilot)
+
+        asyncio.run(go())
+
+    def test_select_with_keys_and_mouse(self):
+        RowW = self.app_mod.SessionRow
+
+        async def body(a, scr, pilot):
+            self.assertEqual(scr.sel, "codex:aa")
+            await pilot.press("down")
+            await pilot.pause(0.1)
+            self.assertEqual(scr.sel, "codex:bb")
+            self.assertEqual([r.key for r in scr.query(RowW) if r.has_class("-selected")], ["codex:bb"])
+            await pilot.press("up", "up")
+            await pilot.pause(0.1)
+            self.assertEqual(scr.sel, "codex:aa")
+            card = str(scr.query_one("#card").border_title)
+            self.assertIn("睡眠追踪", card)
+            with mock.patch.object(focus, "focus", return_value=(True, "tmux %1")) as f:
+                await pilot.click(RowW, offset=(5, 1))  # the first row is 睡眠追踪; click the second
+                rows = list(scr.query(RowW))
+                await pilot.click(rows[1])
+                await pilot.pause(0.1)
+                self.assertEqual(scr.sel, "codex:bb")
+                self.assertFalse(f.called)
+                await pilot.double_click(rows[1])
+                await pilot.pause(0.3)
+                self.assertTrue(f.called)
+                self.assertEqual(f.call_args[0][0]["key"], "codex:bb")
+
+        self.run_app(body)
+
+    def test_refresh_keeps_the_selection(self):
+        async def body(a, scr, pilot):
+            await pilot.press("down")
+            await pilot.pause(0.1)
+            self.assertEqual(scr.sel, "codex:bb")
+            codex_turn("cc", "/p/new", "先改哪个？")  # a new session goes in above it
+            await scr.reload()
+            await pilot.pause(0.1)
+            self.assertEqual([s["key"] for _, s in scr.rows][0], "codex:cc")
+            self.assertEqual(scr.sel, "codex:bb")
+            store.update_session("codex:bb", {"status": "ended"})  # gone from the list: the first row
+            await scr.reload()
+            self.assertEqual(scr.sel, "codex:cc")
+
+        self.run_app(body)
+
+    def test_narrow_terminal_stacks_list_over_card(self):
+        async def body(a, scr, pilot):
+            lst, card = scr.query_one("#list"), scr.query_one("#card")
+            self.assertTrue(scr.has_class("narrow"))
+            self.assertGreater(card.region.y, lst.region.y)
+            self.assertEqual(card.region.x, lst.region.x + 1)
+            await pilot.resize_terminal(130, 30)
+            await pilot.pause(0.2)
+            self.assertFalse(scr.has_class("narrow"))
+            self.assertGreater(card.region.x, lst.region.x + lst.region.width - 2)
+            self.assertEqual(card.region.y, lst.region.y)
+
+        self.run_app(body, size=(80, 30))
+
+    def test_idea_box(self):
+        from textual.widgets import Input
+
+        async def body(a, scr, pilot):
+            await pilot.press("i")
+            await pilot.pause(0.1)
+            box = a.screen.query_one(Input)
+            await pilot.press(*"caffeine")
+            box.insert_text_at_cursor(" 周总结")  # what an IME hands over once composed
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            self.assertIs(a.screen, scr)
+            ideas = store.load_ideas()
+            self.assertEqual([(i["text"], i["project"], i["session"]) for i in ideas],
+                             [("caffeine 周总结", "睡眠追踪", "codex:aa")])
+            await pilot.press("i")
+            await pilot.press(*"nope", "escape")
+            await pilot.pause(0.1)
+            self.assertIs(a.screen, scr)
+            self.assertEqual(len(store.load_ideas()), 1)
+
+        self.run_app(body)
+
+    def test_full_card_and_all(self):
+        async def body(a, scr, pilot):
+            await pilot.press("space")
+            self.assertTrue(scr.has_class("full"))
+            await pilot.press("escape")
+            self.assertFalse(scr.has_class("full"))
+            store.update_session("codex:bb", {"status": "ended"})
+            await scr.reload()
+            self.assertEqual(len(scr.rows), 1)
+            await pilot.press("a")
+            await pilot.pause(0.2)
+            self.assertEqual(len(scr.rows), 2)
+
+        self.run_app(body)
+
+
 if __name__ == "__main__":
     unittest.main()
