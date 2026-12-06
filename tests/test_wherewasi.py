@@ -441,18 +441,23 @@ class SessionEnd(Base):
                              "source": "startup"})
         self.assertNotEqual(store.get_session("claude:old")["status"], "ended")
 
-    def test_a_session_no_claude_process_holds_is_ended(self):
+    def test_a_session_whose_terminal_has_no_claude_or_a_newer_one_is_ended(self):
         self.prompt("gone", "/p/oura", {"tty": "/dev/ttys001"})
-        self.prompt("here", "/p/oura", {"tty": "/dev/ttys002"})
-        self.prompt("dead_pid", "/p/web", {"tty": "/dev/ttys003"})
-        self.assertIn("web", ls_output())  # no pid files yet: nothing is hidden on a guess
+        self.prompt("old", "/p/web", {"tty": "/dev/ttys002"})
+        self.prompt("new", "/p/web", {"tty": "/dev/ttys002"})
+        self.prompt("no_tty", "/p/api", {})
+        self.assertEqual(len(cli.inbox()), 4)  # no pid files yet: nothing is hidden on a guess
         sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
         sessions.mkdir(parents=True)
-        (sessions / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "here"}))
-        (sessions / "2.json").write_text(json.dumps({"pid": 2 ** 22 + 12345, "sessionId": "dead_pid"}))
-        (sessions / "3.json").write_text("not json")
-        self.assertEqual([s["key"] for _, s in cli.inbox()], ["claude:here"])
-        self.assertIn("ENDED", ls_output("-a"))
+        (sessions / "1.json").write_text(json.dumps({"pid": 4242, "sessionId": "stale-id"}))  # ids are ignored
+        for bad in ({"pid": 0}, {"pid": True}, {"pid": 2 ** 40}, {"pid": "7"}, [], None):
+            (sessions / f"bad{len(list(sessions.iterdir()))}.json").write_text(json.dumps(bad))
+        (sessions / "x.json").write_text("not json")
+        with mock.patch.object(focus, "process_ttys", return_value={4242: "/dev/ttys002", 1: "/dev/ttys001"}):
+            self.assertEqual(sorted(s["key"] for _, s in cli.inbox()), ["claude:new", "claude:no_tty"])
+            self.assertIn("ENDED", ls_output("-a"))
+        with mock.patch.object(focus, "process_ttys", return_value={}):  # ps failed: can't tell
+            self.assertEqual(len(cli.inbox()), 4)
 
     def test_same_terminal(self):
         self.assertTrue(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/a", "program": "x"}))

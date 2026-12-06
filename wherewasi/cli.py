@@ -40,39 +40,59 @@ def ago(ts) -> str:
     return f"{s // 86400}d"
 
 
-def live_claude_sessions():
-    """The session ids running Claude Code processes hold right now, from ~/.claude/sessions/<pid>.json.
+def claude_ttys():
+    """The terminals live Claude Code processes run in, or None when that can't be told.
 
-    None when that can't be told (no such files: an older Claude Code, or none running), so nothing is hidden
-    on a guess. A terminal closed or a crash never sends SessionEnd; this is what catches those."""
+    The pids come from ~/.claude/sessions/<pid>.json; ps says which are alive and on which tty. The session
+    ids in those files are not used: they are an undocumented format and are reported to lag after /clear.
+    None (no usable pid files, or ps failed) means nothing is hidden on a guess."""
     base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "sessions"
-    live, seen = set(), False
+    pids = set()
     for p in base.glob("*.json"):
         try:
             data = json.loads(p.read_text("utf-8"))
-            pid, sid = int(data["pid"]), data["sessionId"]
         except Exception:
             continue
-        seen = True
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        except PermissionError:
-            pass
-        live.add(sid)
-    return live if seen else None
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31:
+            pids.add(pid)
+    if not pids:
+        return None
+    ttys = focus.process_ttys()
+    if not ttys:
+        return None
+    return {ttys[pid] for pid in pids if pid in ttys}
 
 
-def live_status(sess: dict, live_claude=None) -> str:
+def gone_claude_sessions(sessions, live_ttys) -> set:
+    """Keys of Claude sessions that can't be running any more, though no SessionEnd said so (a closed
+    terminal, a crash, a /resume). A terminal runs one Claude at a time: a session is gone when no Claude
+    runs in its terminal, or when a newer session has been seen in that terminal since."""
+    if live_ttys is None:
+        return set()
+    newest = {}  # tty -> the session updated last there
+    for s in sessions:
+        tty = (s.get("term") or {}).get("tty")
+        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+            if tty not in newest or s.get("updated", 0) > newest[tty].get("updated", 0):
+                newest[tty] = s
+    gone = set()
+    for s in sessions:
+        tty = (s.get("term") or {}).get("tty")
+        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+            if tty not in live_ttys or newest[tty]["key"] != s["key"]:
+                gone.add(s["key"])
+    return gone
+
+
+def live_status(sess: dict, gone=frozenset()) -> str:
     """Hooks can't see every resume (e.g. you approved a permission or typed into Codex).
     If the agent's log moved after it stopped, it is running again.
-    live_claude: the ids from live_claude_sessions(); a Claude session no process holds is over."""
+    gone: keys from gone_claude_sessions(), shown as ended."""
     status = sess.get("status", "idle")
     if status == "ended":
         return status
-    if (live_claude is not None and sess.get("agent") == "claude" and sess.get("session_id")
-            and sess["session_id"] not in live_claude):
+    if sess.get("key") in gone:
         return "ended"
     since = sess.get("status_since") or 0
     watch = None
@@ -91,9 +111,10 @@ def live_status(sess: dict, live_claude=None) -> str:
 
 def inbox(show_all: bool = False):
     rows = []
-    live_claude = live_claude_sessions()
-    for sess in store.load_sessions().values():
-        st = live_status(sess, live_claude)
+    sessions = list(store.load_sessions().values())
+    gone = gone_claude_sessions(sessions, claude_ttys())
+    for sess in sessions:
+        st = live_status(sess, gone)
         if not show_all and st == "ended":
             continue
         if not show_all and st == "idle" and time.time() - sess.get("updated", 0) > 86400:
