@@ -349,5 +349,112 @@ class Panel(Base):
         self.assertIsNone(tui.save_idea("   ", sess))
 
 
+class FakeCurses:
+    """Just enough of the curses module to draw the panel into a grid of cells."""
+    A_NORMAL, A_BOLD, A_DIM, A_REVERSE = 0, 1 << 8, 1 << 9, 1 << 10
+    COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW = 0, 1, 2, 3
+    COLORS = 256
+    KEY_UP, KEY_DOWN, KEY_ENTER, KEY_BACKSPACE, KEY_RESIZE = 259, 258, 343, 263, 410
+    error = Exception
+
+    def __init__(self):
+        self.pairs = {}
+
+    def curs_set(self, n): pass
+    def has_colors(self): return True
+    def start_color(self): pass
+    def use_default_colors(self): pass
+    def init_pair(self, n, fg, bg): self.pairs[n] = (fg, bg)
+    def color_pair(self, n): return n << 16
+    def resizeterm(self, h, w): pass
+    def update_lines_cols(self): pass
+
+
+class FakeScreen:
+    def __init__(self, h, w):
+        self.h, self.w = h, w
+        self.erase()
+
+    def erase(self):
+        self.cells = [[(" ", 0)] * self.w for _ in range(self.h)]
+
+    clear = erase
+
+    def getmaxyx(self): return self.h, self.w
+    def keypad(self, on): pass
+    def timeout(self, ms): pass
+    def refresh(self): pass
+
+    def addstr(self, y, x, s, attr=0):
+        for ch in s:
+            cw = text.char_width(ch)
+            assert x + cw <= self.w, (y, x, s)
+            self.cells[y][x] = (ch, attr)
+            if cw == 2:
+                self.cells[y][x + 1] = ("", attr)
+            x += cw
+
+    def line(self, y):
+        return "".join(ch for ch, _ in self.cells[y]).rstrip()
+
+    def attrs(self, y, start, end):
+        return {a for _, a in self.cells[y][start:end]}
+
+
+class CursesPanel(Base):
+    def setUp(self):
+        super().setUp()
+        for tid, proj, ask in (("aa", "睡眠追踪", "要不要先做周报？"), ("bb", "web", "")):
+            cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": tid, "cwd": f"/p/{proj}",
+                                                   "input-messages": ["加睡眠目标"], "last-assistant-message": ask or "done."})])
+        self.c = FakeCurses()
+
+    def draw(self, h, w):
+        scr = FakeScreen(h, w)
+        panel = tui.Panel(scr, self.c, 2.0, False)
+        with mock.patch.object(tui.os, "get_terminal_size", side_effect=OSError):
+            panel.draw()
+        return panel, scr
+
+    def test_header_list_preview_and_hints(self):
+        panel, scr = self.draw(24, 90)
+        lines = [scr.line(y) for y in range(24)]
+        self.assertTrue(lines[1].lstrip().startswith("#  STATUS"))
+        self.assertIn("睡眠追踪", lines[2])
+        self.assertIn("web", lines[3])
+        self.assertTrue(lines[4].startswith("─"))
+        self.assertTrue(any("要你决定" in l for l in lines[5:]))
+        self.assertEqual(lines[23].strip(), tui.HELP)
+        # columns line up whatever the project name's width
+        col = [text.display_width(l[: l.index("codex")]) for l in lines[2:4]]
+        self.assertEqual(col[0], col[1])
+        self.assertEqual(text.display_width(lines[1][: lines[1].index("AGENT")]), col[0])
+
+    def test_status_colour_only_in_status_column(self):
+        panel, scr = self.draw(24, 90)
+        (st0, _), (st1, _) = panel.rows
+        start = 2 + 4  # marker, then "NN  "
+        w0, w1 = start + len(cli.LABEL[st0]), start + len(cli.LABEL[st1])
+        self.assertEqual(scr.attrs(2, start, w0), {panel.sel_status[st0]})
+        self.assertEqual(scr.attrs(3, start, w1), {panel.status[st1]})
+        self.assertEqual(scr.attrs(2, 0, start) | scr.attrs(2, w0, 80), {panel.sel_attr})  # the rest: grey bar, no red
+        self.assertEqual(scr.attrs(3, w1, 80), {0})
+        self.assertNotEqual(panel.sel_status[st0], panel.status[st0])
+
+    def test_short_terminal_cuts_the_preview_not_the_list(self):
+        panel, scr = self.draw(7, 60)
+        self.assertIn("睡眠追踪", scr.line(2))
+        self.assertIn("web", scr.line(3))
+        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.HELP, 59).strip())
+        self.assertEqual(tui.layout(5, 2, 0), (2, 0, 0))
+        self.assertEqual(tui.layout(4, 5, 4), (1, 4, 0))
+        self.assertEqual(tui.layout(30, 2, 1, extra=1), (2, 0, 24))
+
+    def test_clip_counts_wide_characters(self):
+        self.assertEqual(text.display_width(text.clip("睡眠追踪 abc", 6)), 6)
+        self.assertTrue(text.clip("睡眠追踪 abc", 6).startswith("睡眠…"))
+        self.assertEqual(text.clip("a  b", 6), "a  b  ")
+
+
 if __name__ == "__main__":
     unittest.main()

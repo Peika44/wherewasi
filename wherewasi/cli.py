@@ -81,6 +81,15 @@ def next_line(st: str, sess: dict) -> str:
     return card.get("done") or sess.get("last_user") or ""
 
 
+def project_width(rows) -> int:
+    return min(18, max((display_width(s.get("project", "")) for _, s in rows), default=7) + 1)
+
+
+def ls_header(proj_w: int) -> str:
+    """The grey column header `wwi ls` and `wwi watch` both print."""
+    return f" #  {'STATUS':<10}{'AGO':>4}  {'AGENT':<7}{fit('PROJECT', proj_w)} NEXT"
+
+
 def cmd_ls(args) -> int:
     rows = inbox(args.all)
     n_ideas = len(open_ideas())
@@ -91,8 +100,8 @@ def cmd_ls(args) -> int:
             print(idea_hint)
         return 0
     width = shutil.get_terminal_size((100, 20)).columns
-    proj_w = min(18, max(display_width(s.get("project", "")) for _, s in rows) + 1)
-    head = f" #  {'STATUS':<10}{'AGO':>4}  {'AGENT':<7}{fit('PROJECT', proj_w)} NEXT"
+    proj_w = project_width(rows)
+    head = ls_header(proj_w)
     print(_dim(head))
     rest = max(20, width - display_width(head) + 4)
     links = focus.links_enabled()

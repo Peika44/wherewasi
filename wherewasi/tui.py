@@ -1,19 +1,20 @@
 """`wwi watch`: the inbox as a live panel you can drive from the keyboard (curses, stdlib only).
 
-↑↓/jk select · ⏎ jump to the agent's terminal · 1-9 jump to that row · space the card
+The list (same columns as `wwi ls`), a preview of the selected session's card under it, key hints at the bottom.
+↑↓/jk select · ⏎ jump to the agent's terminal · 1-9 jump to that row · space the full card
 i catch an idea · a show old sessions · q quit
 """
 from __future__ import annotations
 
 import io
 import os
-import time
+import sys
 from contextlib import redirect_stdout
 
 from . import cli, focus, store
-from .text import display_width, fit, trunc
+from .text import clip, display_width, fit, trunc
 
-HELP = "↑↓ select  ⏎ jump  space card  i idea  a all  q quit"
+HELP = "↑↓ 选择 · ⏎ 跳过去 · 空格 卡片 · i 记想法 · a 全部 · q 退出"
 
 
 # ---------------------------------------------------------------- pure parts (tested)
@@ -27,11 +28,30 @@ def move(rows, sel_key, delta):
     return keys[max(0, min(len(keys) - 1, i + delta))]
 
 
-def row_text(i, st, sess, width) -> str:
-    label = f"{cli.LABEL.get(st, st):<10}"
-    head = f"{i:>2}  {label}{cli.ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}" \
-           f"{fit(sess.get('project', '?'), 16)} "
-    return head + fit(cli.next_line(st, sess), max(0, width - display_width(head)))
+def row_parts(i, st, sess, width, proj_w=16):
+    """(number, status word, the rest) of one list row, the same columns as `wwi ls`, width display cells."""
+    word = cli.LABEL.get(st, st)
+    pre = f"{i:>2}  "
+    head = " " * max(0, 10 - display_width(word)) + f"{cli.ago(sess.get('status_since')):>4}  " \
+        f"{sess.get('agent', '?'):<7}{fit(sess.get('project', '?'), proj_w)} "
+    used = display_width(pre + word + head)
+    return pre, word, head + fit(cli.next_line(st, sess), max(0, width - used))
+
+
+def row_text(i, st, sess, width, proj_w=16) -> str:
+    return "".join(row_parts(i, st, sess, width, proj_w))
+
+
+def layout(h, n_rows, sel_index, extra=0):
+    """How many list rows fit, which one comes first, and how many lines are left for the preview.
+
+    Screen: title, header, the list, [preview], [message], key hints. The preview gives way first."""
+    room = max(0, h - 3 - extra)
+    shown = min(n_rows, room)
+    top = 0
+    if shown and sel_index >= shown:
+        top = sel_index - shown + 1
+    return shown, top, max(0, room - shown)
 
 
 def card_lines(sess) -> list:
@@ -60,31 +80,54 @@ class Panel:
         self.interval, self.show_all = interval, show_all
         self.sel = None
         self.message = ""
-        self.card = None  # lines of the card being shown
+        self.card = None  # lines of the full card, when space opened it
         self.typing = None  # the idea being typed
         self.rows = []
         curses.curs_set(0)
         scr.keypad(True)
         scr.timeout(int(interval * 1000))
-        self.attr = {"needs_you": curses.A_BOLD, "idle": curses.A_BOLD, "working": curses.A_NORMAL}
-        if curses.has_colors():
-            curses.start_color()
-            try:
-                curses.use_default_colors()
-                bg = -1
-            except curses.error:
-                bg = curses.COLOR_BLACK
-            for n, color in ((1, curses.COLOR_RED), (2, curses.COLOR_YELLOW), (3, curses.COLOR_GREEN)):
-                curses.init_pair(n, color, bg)
-            self.attr = {"needs_you": curses.color_pair(1) | curses.A_BOLD,
-                         "idle": curses.color_pair(2) | curses.A_BOLD,
-                         "working": curses.color_pair(3)}
+        self.setup_colors()
 
-    def put(self, y, x, text, attr=0):
+    def setup_colors(self):
+        c = self.c
+        self.status = {"needs_you": c.A_BOLD, "idle": c.A_BOLD, "working": c.A_NORMAL}
+        self.sel_status = dict(self.status)
+        self.grey = c.A_DIM
+        self.sel_attr = c.A_REVERSE
+        if not c.has_colors():
+            return
+        c.start_color()
+        try:
+            c.use_default_colors()
+            bg = -1
+        except c.error:
+            bg = c.COLOR_BLACK
+        colors = getattr(c, "COLORS", 8)
+        hues = {"needs_you": c.COLOR_RED, "idle": c.COLOR_YELLOW, "working": c.COLOR_GREEN}
+        for n, (st, hue) in enumerate(hues.items(), 1):
+            c.init_pair(n, hue, bg)
+            self.status[st] = c.color_pair(n) | c.A_BOLD
+        if colors < 16:  # no grey: reverse video for the selection, status still coloured on the others
+            self.sel_status = {st: c.A_REVERSE | c.A_BOLD for st in hues}
+            return
+        dark, white, grey = (236, 15, 245) if colors >= 256 else (8, 15, 8)
+        c.init_pair(4, white, dark)
+        c.init_pair(5, grey, bg)
+        self.sel_attr = c.color_pair(4) | c.A_BOLD
+        self.grey = c.color_pair(5)
+        for n, (st, hue) in enumerate(hues.items(), 6):
+            c.init_pair(n, hue, dark)
+            self.sel_status[st] = c.color_pair(n) | c.A_BOLD
+
+    def put(self, y, x, text, attr=0, width=None):
+        """Write text at (y, x), cut or padded to `width` display cells (default: to the right edge)."""
         h, w = self.scr.getmaxyx()
-        if 0 <= y < h and x < w - 1:
+        room = w - 1 - x
+        if width is not None:
+            room = min(room, width)
+        if 0 <= y < h and room > 0:
             try:
-                self.scr.addstr(y, x, fit(text, w - 1 - x).rstrip() if attr == 0 else fit(text, w - 1 - x), attr)
+                self.scr.addstr(y, x, clip(text, room), attr)
             except self.c.error:
                 pass
 
@@ -94,11 +137,31 @@ class Panel:
                 return st, sess
         return None, None
 
+    def resized(self):
+        """After SIGWINCH: make curses take the new size and repaint from scratch."""
+        c = self.c
+        try:
+            size = os.get_terminal_size(sys.__stdout__.fileno())
+            if (size.lines, size.columns) != self.scr.getmaxyx():
+                c.resizeterm(size.lines, size.columns)
+        except (OSError, ValueError, AttributeError, c.error):
+            pass
+        if hasattr(c, "update_lines_cols"):
+            c.update_lines_cols()
+        self.scr.clear()
+
     def draw(self):
         c = self.c
         self.rows = cli.inbox(self.show_all)
-        if self.sel not in [s["key"] for _, s in self.rows]:
-            self.sel = self.rows[0][1]["key"] if self.rows else None
+        keys = [s["key"] for _, s in self.rows]
+        if self.sel not in keys:
+            self.sel = keys[0] if keys else None
+        try:  # a resize that arrived while we were not reading keys
+            size = os.get_terminal_size(sys.__stdout__.fileno())
+            if (size.lines, size.columns) != self.scr.getmaxyx():
+                self.resized()
+        except (OSError, ValueError, AttributeError):
+            pass
         self.scr.erase()
         h, w = self.scr.getmaxyx()
         n_ideas = len(cli.open_ideas())
@@ -106,31 +169,52 @@ class Panel:
         title = " wherewasi" + (" · all" if self.show_all else "")
         self.put(0, 0, title, c.A_BOLD)
         if right:
-            self.put(0, max(len(title) + 2, w - 2 - display_width(right)), right)
+            self.put(0, max(display_width(title) + 2, w - 2 - display_width(right)), right)
+
+        bottom = []  # the lines above the key hints
+        if self.typing is not None:
+            proj = (self.selected()[1] or {}).get("project") or "inbox"
+            bottom = [(f" 💡 ({proj}) {self.typing}▏   ⏎ 保存 · esc 取消", c.A_BOLD)]
+        elif self.message:
+            bottom = [(" " + self.message, 0)]
 
         if self.card is not None:
-            for y, line in enumerate(self.card[: h - 3], 2):
-                self.put(y, 1, line)
-            self.put(h - 1, 0, " ⏎ jump  i idea  any other key: back", c.A_DIM)
+            for y, line in enumerate(self.card[: max(0, h - 3 - len(bottom))], 2):
+                self.put(y, 1, line, c.A_BOLD if y == 2 else 0)
         elif not self.rows:
             self.put(2, 1, "No agent sessions yet. Use Claude Code or Codex and they show up here.")
         else:
-            for i, (st, sess) in enumerate(self.rows[: h - 4], 1):
-                y = i + 1
-                mine = sess["key"] == self.sel
-                self.put(y, 0, "▶" if mine else " ", c.A_BOLD)
-                text = row_text(i, st, sess, w - 3)
-                self.put(y, 2, text, (c.A_REVERSE if mine else 0) | self.attr.get(st, 0))
+            self.draw_list(h, w, len(bottom))
 
-        if self.typing is not None:
-            proj = (self.selected()[1] or {}).get("project") or "inbox"
-            self.put(h - 2, 0, f" 💡 ({proj}) {self.typing}▏", c.A_BOLD)
-            self.put(h - 1, 0, " ⏎ save  esc cancel", c.A_DIM)
-        elif self.card is None:
-            if self.message:
-                self.put(h - 2, 0, " " + self.message)
-            self.put(h - 1, 0, " " + HELP, c.A_DIM)
+        for n, (text, attr) in enumerate(bottom):
+            self.put(h - 1 - len(bottom) + n, 0, text, attr)
+        self.put(h - 1, 0, " " + HELP, self.grey)
         self.scr.refresh()
+
+    def draw_list(self, h, w, extra):
+        proj_w = cli.project_width(self.rows)
+        self.put(1, 2, cli.ls_header(proj_w), self.grey)
+        sel_i = [s["key"] for _, s in self.rows].index(self.sel)
+        shown, top, left = layout(h, len(self.rows), sel_i, extra)
+        for y, i in enumerate(range(top, top + shown), 2):
+            st, sess = self.rows[i]
+            mine = i == sel_i
+            base = self.sel_attr if mine else 0
+            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w)
+            self.put(y, 0, "▶ " if mine else "  ", base)
+            x = 2
+            self.put(y, x, pre, base)
+            x += display_width(pre)
+            self.put(y, x, word, (self.sel_status if mine else self.status).get(st, base), display_width(word))
+            x += display_width(word)
+            self.put(y, x, rest, base)
+        if left >= 2:  # preview of the selected session's card; it is the first thing to go when space runs out
+            y = 2 + shown
+            self.put(y, 0, "─" * (w - 1), self.grey)
+            lines = card_lines(self.rows[sel_i][1])
+            for n, line in enumerate(lines[: left - 1]):
+                grey = n == 1 or line.startswith("card:")
+                self.put(y + 1 + n, 1, line, self.c.A_BOLD if n == 0 else (self.grey if grey else 0))
 
     def jump(self, sess):
         if not sess:
@@ -169,8 +253,10 @@ class Panel:
             return False
         if k in (c.KEY_UP, "k"):
             self.sel = move(self.rows, self.sel, -1)
+            self.message = ""
         elif k in (c.KEY_DOWN, "j"):
             self.sel = move(self.rows, self.sel, 1)
+            self.message = ""
         elif k in ("\n", "\r", c.KEY_ENTER):
             self.jump(self.selected()[1])
         elif isinstance(k, str) and k in "123456789" and int(k) <= len(self.rows):
@@ -192,6 +278,7 @@ class Panel:
             except KeyboardInterrupt:
                 return
             if k == self.c.KEY_RESIZE:
+                self.resized()
                 continue
             if not self.key(k):
                 return

@@ -175,8 +175,27 @@ def has_cjk(s: str) -> bool:
     return any("一" <= ch <= "鿿" or "぀" <= ch <= "ヿ" for ch in s or "")
 
 
+def char_width(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def display_width(s: str) -> int:
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+    return sum(char_width(ch) for ch in s)
+
+
+def clip(s: str, width: int) -> str:
+    """Like fit, but keeps the spacing (for text that is already laid out in columns)."""
+    s = (s or "").replace("\t", "    ")
+    s = "".join(ch for ch in s if ch.isprintable() or ch == " ")
+    if display_width(s) > width:
+        out, w = [], 0
+        for ch in s:
+            if w + char_width(ch) > width - 1:
+                break
+            out.append(ch)
+            w += char_width(ch)
+        s = "".join(out) + ("…" if width > 0 else "")
+    return s + " " * max(0, width - display_width(s))
 
 
 def fit(s: str, width: int) -> str:
