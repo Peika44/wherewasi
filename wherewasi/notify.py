@@ -84,13 +84,12 @@ def headline(sess: dict):
 
 
 def project_label(sess: dict) -> str:
-    """The project, with the tag `wwi ls` would give it when other open sessions share the project."""
+    """The project, with the tag `wwi ls` gives it: the same rows (cli.inbox, so sessions whose terminal
+    closed don't count), plus this session should ls have left it out."""
     project = sess.get("project") or "?"
     try:
         from . import cli  # late: cli imports this module
-        rows = [("", s) for s in store.load_sessions().values()
-                if s.get("project") == sess.get("project") and s.get("status") != "ended"
-                and s.get("key") != sess.get("key")]
+        rows = [r for r in cli.inbox() if r[1].get("key") != sess.get("key")]
         rows.append(("", sess))
         return cli.join_tag(project, cli.project_tags(rows).get(sess.get("key"), ""), SUBTITLE_MAX)
     except Exception:

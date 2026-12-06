@@ -467,6 +467,24 @@ class Headline(Base):
             notify.send("Codex · your turn", "--help", "", "app")
         self.assertEqual(popen.call_args[0][0], ["notify-send", "--", "Codex · your turn · app", "--help"])
 
+    def test_a_session_whose_terminal_closed_does_not_count(self):
+        """Same rows as `wwi ls`: an old Claude on another branch, its terminal closed, must not turn the tags
+        of two live sessions on main into branch names (both would read "app main")."""
+        now = time.time()
+        rows = {"claude:old": ("feature", "/dev/ttys001", "old task", now - 300),
+                "claude:a": ("main", "/dev/ttys002", "alpha task", now - 60),
+                "claude:b": ("main", "/dev/ttys003", "beta task", now)}
+        for key, (branch, tty, goal, t) in rows.items():
+            store.update_session(key, {"key": key, "agent": "claude", "project": "app", "status": "idle",
+                                       "branch": branch, "goal": goal, "term": {"tty": tty},
+                                       "status_since": t})
+        with mock.patch.object(cli, "claude_ttys", return_value={"/dev/ttys002", "/dev/ttys003"}):
+            ls = cli.project_labels(cli.inbox())
+            self.assertNotIn("claude:old", ls)
+            for key in ("claude:a", "claude:b"):
+                self.assertEqual(notify.headline(store.get_session(key))[1], ls[key])
+        self.assertEqual({ls["claude:a"], ls["claude:b"]}, {"app alpha task", "app beta task"})
+
     def test_desktop_notification_uses_it(self):
         sess = {"key": "codex:a", "agent": "codex", "project": "oura", "status": "needs_you",
                 "card": {"decide": "-x 有没有便血？"}}
