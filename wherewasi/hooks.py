@@ -14,13 +14,21 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import focus, notify, store
+from . import focus, gitinfo, notify, store
 from .summarize import summarize
 from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrappers, trunc
 
 
 def project_name(cwd: str) -> str:
     return Path(cwd).name or cwd if cwd else "?"
+
+
+def project_fields(cwd: str) -> dict:
+    """project (the main repo's name, so every worktree of it is one project) and git (branch, worktree)."""
+    git = gitinfo.identify(cwd) if cwd else None
+    if not git:
+        return {"project": project_name(cwd)}
+    return {"project": git["project"], "git": git}
 
 
 def _sync() -> bool:
@@ -95,7 +103,7 @@ def handle_claude(payload: dict):
         "agent": "claude",
         "session_id": sid,
         "cwd": cwd,
-        "project": project_name(cwd),
+        **project_fields(cwd),
         "transcript_path": payload.get("transcript_path"),
     }
     now = time.time()
@@ -196,7 +204,7 @@ def handle_codex(payload: dict) -> None:
         "agent": "codex",
         "session_id": tid,
         "cwd": cwd,
-        "project": project_name(cwd),
+        **project_fields(cwd),
         "status": "idle",
         "status_since": time.time(),
         "waiting_reason": "",
