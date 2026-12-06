@@ -83,6 +83,22 @@ def for_session(sess: dict, in_hook: bool = False) -> None:
             push_session(sess, cfg)
 
 
+def broadcast(line: str, priority: str = "default", tags=()) -> None:
+    """One message that isn't about a single session (a usage limit, say) to every backend.
+    It names projects only, so it's the same in ntfy's minimal and full modes."""
+    try:
+        cfg = store.load_config()
+        if cfg.get("notify", "all") == "off":
+            return
+        backends = cfg.get("notify_backends") or ["desktop"]
+        if "desktop" in backends:
+            send("wherewasi", line)
+        if "ntfy" in backends and cfg.get("ntfy_topic"):
+            ntfy_post(cfg, "wherewasi", line, priority, list(tags))
+    except Exception:
+        store.log_error("broadcast")
+
+
 # ---------------------------------------------------------------- ntfy
 
 def push_later(key: str) -> None:

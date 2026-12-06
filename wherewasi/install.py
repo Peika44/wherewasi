@@ -11,7 +11,9 @@ import time
 from pathlib import Path
 
 MARK = "wherewasi"
-CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd")
+CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd", "StopFailure")
+# StopFailure matches on its error: only usage limits matter here
+CLAUDE_MATCHERS = {"Notification": "", "StopFailure": "rate_limit"}
 
 
 def claude_settings_path() -> Path:
@@ -51,8 +53,8 @@ def install_claude() -> str:
         if any(MARK in h.get("command", "") for g in groups for h in g.get("hooks", [])):
             continue
         group = {"hooks": [{"type": "command", "command": cmd}]}
-        if event == "Notification":
-            group = {"matcher": "", **group}
+        if event in CLAUDE_MATCHERS:
+            group = {"matcher": CLAUDE_MATCHERS[event], **group}
         groups.append(group)
         added.append(event)
     if not added:

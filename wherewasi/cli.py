@@ -7,12 +7,12 @@ import shutil
 import sys
 import time
 
-from . import __version__, focus, hooks, install, store
+from . import __version__, focus, hooks, install, limits, store
 from .text import display_width, fit, has_cjk, strip_wrappers, trunc
 
-ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
-LABEL = {"needs_you": "WAITING", "idle": "YOUR TURN", "working": "RUNNING", "ended": "ENDED"}
-COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2"}
+ORDER = {"needs_you": 0, "idle": 1, "limited": 1.5, "working": 2, "ended": 4}
+LABEL = {"needs_you": "WAITING", "idle": "YOUR TURN", "working": "RUNNING", "ended": "ENDED", "limited": "LIMITED"}
+COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2", "limited": "38;5;67"}  # 67: grey-blue
 
 
 def _color(s: str, code: str) -> str:
@@ -81,6 +81,8 @@ def next_line(st: str, sess: dict) -> str:
     card = sess.get("card") or {}
     if st == "working":
         return "… " + (user_text(sess, "last_user") or card.get("goal") or "")
+    if st == "limited":
+        return limits.describe(sess)
     if card.get("decide"):
         return card["decide"]
     if sess.get("waiting_reason"):
@@ -153,12 +155,17 @@ def card_view(st: str, sess: dict) -> dict:
     card = sess.get("card") or {}
     zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
     L = (dict(goal="目标", done="刚做完", blocked="卡在", decide="要你决定", note="你的笔记", asked="你上次说",
-              ideas="这个项目的想法")
+              ideas="这个项目的想法", limit="额度")
          if zh else dict(goal="Goal", done="Just did", blocked="Stuck on", decide="You decide", note="Your note",
-                         asked="You last said", ideas="Ideas for this project"))
+                         asked="You last said", ideas="Ideas for this project", limit="Limit"))
     goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
     last = user_text(sess, "last_user")
+    lim = sess.get("limit") or {}
+    limit_row = ""
+    if st == "limited":
+        limit_row = f"{limits.type_label(lim.get('type', ''), zh)} · {limits.describe(sess)}"
     rows = [(k, L[k], v) for k, v in (
+        ("limit", limit_row),
         ("goal", goal),
         ("asked", last if last not in (goal, user_text(sess, "goal")) else ""),
         ("done", card.get("done")),
@@ -470,6 +477,18 @@ def main(argv=None) -> int:
         except Exception:
             store.log_error("worker")
         return 0
+    if argv[:1] == ["_wake"] and len(argv) >= 2:
+        try:
+            limits.wait(argv[1])
+        except Exception:
+            store.log_error("wake")
+        return 0
+    if not os.environ.get("WWI_INTERNAL"):
+        try:
+            limits.catch_up()  # a waiter that died (a reboot): restart it, or send what's due
+        except Exception:
+            store.log_error("catch up")
+
     if argv[:1] == ["_push"] and len(argv) >= 2:
         from . import notify
 

@@ -174,7 +174,7 @@ def log_error(where: str) -> None:
 def load_config() -> dict:
     cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto",
            "notify_backends": ["desktop"], "ntfy_server": "https://ntfy.sh", "ntfy_topic": "", "ntfy_token": "",
-           "ntfy_detail": "minimal"}
+           "ntfy_detail": "minimal", "limit_probe": True, "limit_auto_continue": False}
     cfg.update(_config_file())
     env = {
         "summarizer": os.environ.get("WWI_SUMMARIZER"),
@@ -225,3 +225,27 @@ def claim_push(key: str, signature: str, now: float, min_gap: float) -> bool:
         tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
         os.replace(tmp, p)
         return True
+
+
+def edit_state(name: str, fn):
+    """Read ~/.wherewasi/<name>.json, let fn change it in place, write it back, all under the lock.
+    Returns what fn returns."""
+    with locked():
+        p = home() / f"{name}.json"
+        try:
+            data = json.loads(p.read_text("utf-8")) if p.exists() else {}
+        except Exception:
+            data = {}
+        result = fn(data)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(tmp, p)
+        return result
+
+
+def read_state(name: str) -> dict:
+    p = home() / f"{name}.json"
+    try:
+        return json.loads(p.read_text("utf-8")) if p.exists() else {}
+    except Exception:
+        return {}

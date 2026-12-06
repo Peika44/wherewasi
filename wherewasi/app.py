@@ -30,8 +30,9 @@ from .tui import save_idea
 RED, YELLOW, GREEN = "#e5484d", "#e9b949", "#46a758"
 BG, RAISED, SELECTED, LINE = "#161618", "#1e1e21", "#2a2a2e", "#3a3a40"
 TEXT, BRIGHT, GREY, DIM = "#d4d4d8", "#ffffff", "#8b8b94", "#5c5c66"
-STATUS_COLOR = {"needs_you": RED, "idle": YELLOW, "working": GREEN, "ended": DIM}
-GROUPS = (("等你", ("needs_you", "idle")), ("在跑", ("working",)), ("已结束", ("ended",)))
+SLATE = "#7d8fa6"  # usage limit: grey-blue, waiting on the clock rather than on you
+STATUS_COLOR = {"needs_you": RED, "idle": YELLOW, "working": GREEN, "ended": DIM, "limited": SLATE}
+GROUPS = (("等你", ("needs_you", "idle")), ("额度受限", ("limited",)), ("在跑", ("working",)), ("已结束", ("ended",)))
 KEYS = (("↑↓", "选择"), ("⏎", "跳过去"), ("空格", "卡片全屏"), ("i", "记想法"), ("a", "全部"), ("q", "退出"))
 NARROW = 100  # below this many columns the card goes under the list
 
@@ -43,7 +44,9 @@ def one_line(s) -> str:
 def summary_text(rows, n_ideas: int) -> Text:
     waiting = sum(st in ("needs_you", "idle") for st, _ in rows)
     running = sum(st == "working" for st, _ in rows)
-    return Text.assemble(("● ", RED), (f"{waiting} 等你", TEXT), "   ", ("● ", GREEN), (f"{running} 在跑", TEXT),
+    limited = sum(st == "limited" for st, _ in rows)
+    held = (("● ", SLATE), (f"{limited} 受限", TEXT), "   ") if limited else ()
+    return Text.assemble(("● ", RED), (f"{waiting} 等你", TEXT), "   ", *held, ("● ", GREEN), (f"{running} 在跑", TEXT),
                          "   ", (f"💡 {n_ideas}", YELLOW))
 
 

@@ -104,19 +104,20 @@ class Panel:
         except c.error:
             bg = c.COLOR_BLACK
         colors = getattr(c, "COLORS", 8)
-        hues = {"needs_you": c.COLOR_RED, "idle": c.COLOR_YELLOW, "working": c.COLOR_GREEN}
-        for n, (st, hue) in enumerate(hues.items(), 1):
+        hues = {"needs_you": c.COLOR_RED, "idle": c.COLOR_YELLOW, "working": c.COLOR_GREEN,
+                "limited": 67 if colors >= 256 else c.COLOR_BLUE}  # 67: grey-blue
+        for n, (st, hue) in enumerate(hues.items(), 10):
             c.init_pair(n, hue, bg)
             self.status[st] = c.color_pair(n) | c.A_BOLD
         if colors < 16:  # no grey: reverse video for the selection, status still coloured on the others
             self.sel_status = {st: c.A_REVERSE | c.A_BOLD for st in hues}
             return
         dark, white, grey = (236, 15, 245) if colors >= 256 else (8, 15, 8)
-        c.init_pair(4, white, dark)
-        c.init_pair(5, grey, bg)
-        self.sel_attr = c.color_pair(4) | c.A_BOLD
-        self.grey = c.color_pair(5)
-        for n, (st, hue) in enumerate(hues.items(), 6):
+        c.init_pair(1, white, dark)
+        c.init_pair(2, grey, bg)
+        self.sel_attr = c.color_pair(1) | c.A_BOLD
+        self.grey = c.color_pair(2)
+        for n, (st, hue) in enumerate(hues.items(), 20):
             c.init_pair(n, hue, dark)
             self.sel_status[st] = c.color_pair(n) | c.A_BOLD
 

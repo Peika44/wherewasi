@@ -14,7 +14,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import focus, notify, store
+from . import focus, limits, notify, store
 from .summarize import summarize
 from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrappers, trunc
 
@@ -123,6 +123,14 @@ def handle_claude(payload: dict):
         return None
     base["term"] = _term()
     store.append_event({"agent": "claude", "event": event, "key": key})
+    if event == "StopFailure":
+        info = limits.detect(payload)
+        if not info:
+            return None  # not a usage limit, or no reset time to wait for
+        store.update_session(key, {**base, "status": "limited", "status_since": now, "waiting_reason": "",
+                                   "limit": info})
+        limits.start(key, "claude", info)
+        return None
     if event == "SessionStart":
         if payload.get("source") == "clear" and base["term"]:
             end_cleared(key, cwd, base["term"], now)

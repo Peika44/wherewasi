@@ -142,8 +142,8 @@ is a lighter curses version of the same panel.
 ## How it works
 
 ```
-Claude Code ─ UserPromptSubmit / Stop / Notification /
-              SessionStart / SessionEnd hooks ──────────────┐
+Claude Code ─ UserPromptSubmit / Stop / StopFailure /
+              Notification / SessionStart / SessionEnd ─────┐
 Codex ─────── notify (agent-turn-complete) ─────────────────┤
                                                             ▼
                                       ~/.wherewasi/sessions.json
@@ -158,6 +158,31 @@ Codex ─────── notify (agent-turn-complete) ───────�
   options. A model card replaces it a few seconds later.
 - If you've moved on before the card is ready (you sent a new prompt, or the agent finished another turn),
   the stale card is dropped.
+
+## When Claude hits a usage limit
+
+When Claude Code stops because a usage limit ran out, the session shows as `LIMITED` with the time the
+limit resets and how long until then:
+
+```
+ 2  LIMITED     4m  claude oura     resets 5:40pm · 2h13m
+```
+
+The card shows which limit it is (session, weekly, Opus, …). Every session that hits the same limit gets
+one push between them. When the limit resets, the sessions go back to `YOUR TURN` and one more push says
+so: "Claude limit reset: oura, stock_tracking can continue".
+
+The reset time Claude Code shows can be hours later than the real one. So while it waits, wherewasi asks
+`claude -p` every 20 minutes whether requests go through again (`limit_probe`), and tells you as soon as one
+does. The probe runs without tools, MCP servers or a saved session, and wherewasi's own hooks are off for it.
+The wait runs in a background process. If that process is gone, for example after a restart, the next `wwi`
+command picks it up, and sends the push if it's already due.
+
+With `limit_auto_continue` on, wherewasi also types `continue` into each session's tmux pane once the limit
+resets. It does this only when the pane shows the agent's prompt with nothing typed and no menu open;
+otherwise you just get the push. Each one is logged in `~/.wherewasi/events.jsonl`, and you get a push for it.
+
+This needs the `StopFailure` hook: run `wwi install` again if you installed an earlier version.
 
 ## Run it on an always-on Mac (e.g. a Mac mini)
 
@@ -198,6 +223,8 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
 | `ntfy_server` / `ntfy_topic` / `ntfy_token` | | `https://ntfy.sh` / – / – | The ntfy server, topic and optional access token (for a server of your own). |
 | `ntfy_detail` | | `minimal` | `minimal` pushes only "oura · codex needs you". `full` also sends the question and options. ntfy.sh is a public server, so the question text is sent only if you choose `full`. |
+| `limit_probe` | | `true` | While waiting for a usage limit, check every 20 minutes with a tiny `claude -p` request whether it's over early. |
+| `limit_auto_continue` | | `false` | When a usage limit resets, type `continue` into the agent's tmux pane if it's sitting at an empty prompt. |
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
@@ -211,6 +238,10 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
   `wwi idea` next to Codex.
 - Codex only reports when a turn ends. If Codex asks a question in the middle of a turn, wherewasi doesn't
   see it until the turn ends.
+- Usage limits are detected only for Claude Code. When Codex hits one, its session log records the turn as
+  ending with `usage_limit_exceeded` and "try again at Nov 27th, 2026 2:33 AM". It isn't confirmed that
+  Codex runs its `notify` command or a lifecycle hook for a turn that ends this way, so wherewasi doesn't
+  try to detect it.
 - In VS Code, `wwi go` can raise the window but not pick the terminal tab.
 - Not every terminal makes `wwi://` links clickable; `wwi go N` works everywhere.
 
@@ -241,6 +272,11 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 里开 agent；从 MacBook SSH 进来时，`wwi go` 和 `wwi watch` 里的回车会直接 `tmux attach` 到那个 pane。
 `wwi phone setup` 会把通知推到手机上的 ntfy app，默认只说“哪个项目在等你”，不带问题原文。具体步骤见上面的
 “Run it on an always-on Mac”一节。
+
+Claude 额度用完时，会话显示为 `LIMITED`，后面是恢复时间和倒计时（`resets 5:40pm · 2h13m`）。同一份额度下受限的
+会话只推一条汇总。恢复后会话变回 `YOUR TURN`，再推一条“Claude 额度恢复了：oura、stock_tracking 可以继续”。
+等待期间每 20 分钟用 `claude -p` 探测一次，提前恢复就提前通知（`limit_probe` 可关）。打开 `limit_auto_continue`
+后，恢复时如果 agent 的 tmux pane 停在空输入框，会自动输入 `continue`。Codex 的额度上限暂时检测不到，见 Known gaps。
 
 ## License
 
