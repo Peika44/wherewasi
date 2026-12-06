@@ -30,6 +30,9 @@ UI = {
         "idea_saved": "💡 #{id} saved ({project})",
         "empty": "No agent sessions yet. Use Claude Code or Codex and they show up here.",
         "ago": "{ago} ago",
+        "ls_empty": "No agent sessions yet. Run `wwi install`, then use Claude Code or Codex as usual.",
+        "ls_ideas": "💡 {n} open idea{s} · `wwi ideas`",
+        "ls_hint": "`wwi show N` card · `wwi go N` jump there · `wwi idea \"…\"` save a thought",
     },
     "zh": {
         "waiting": "等你", "running": "在跑", "ended": "已结束",
@@ -39,6 +42,9 @@ UI = {
         "idea_saved": "💡 #{id} 已记下（{project}）",
         "empty": "还没有 agent 会话。用 Claude Code 或 Codex，它们会出现在这里。",
         "ago": "{ago}前",
+        "ls_empty": "还没有 agent 会话。先运行 `wwi install`，然后照常用 Claude Code 或 Codex。",
+        "ls_ideas": "💡 {n} 条想法 · `wwi ideas`",
+        "ls_hint": "`wwi show N` 看卡片 · `wwi go N` 跳过去 · `wwi idea \"…\"` 记想法",
     },
 }
 

@@ -34,12 +34,12 @@ def move(rows, sel_key, delta):
     return keys[max(0, min(len(keys) - 1, i + delta))]
 
 
-def row_parts(i, st, sess, width, proj_w=16):
+def row_parts(i, st, sess, width, proj_w=16, project=None):
     """(number, status word, the rest) of one list row, the same columns as `wwi ls`, width display cells."""
     word = cli.status_label(st)
     pre = f"{i:>2}  "
     head = " " * max(0, 10 - display_width(word)) + f"{cli.ago(sess.get('status_since')):>4}  " \
-        f"{sess.get('agent', '?'):<7}{fit(sess.get('project', '?'), proj_w)} "
+        f"{sess.get('agent', '?'):<7}{fit(project or sess.get('project', '?'), proj_w)} "
     used = display_width(pre + word + head)
     return pre, word, head + fit(cli.next_line(st, sess), max(0, width - used))
 
@@ -198,7 +198,8 @@ class Panel:
         self.scr.refresh()
 
     def draw_list(self, h, w, extra):
-        proj_w = cli.project_width(self.rows)
+        labels = cli.project_labels(self.rows)
+        proj_w = cli.project_width(self.rows, labels)
         self.put(1, 2, cli.ls_header(proj_w), self.grey)
         sel_i = [s["key"] for _, s in self.rows].index(self.sel)
         shown, top, left = layout(h, len(self.rows), sel_i, extra)
@@ -206,7 +207,7 @@ class Panel:
             st, sess = self.rows[i]
             mine = i == sel_i
             base = self.sel_attr if mine else 0
-            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w)
+            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w, labels.get(sess["key"]))
             self.put(y, 0, "▶ " if mine else "  ", base)
             x = 2
             self.put(y, x, pre, base)

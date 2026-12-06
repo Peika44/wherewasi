@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, focus, hooks, install, store
+from . import __version__, focus, hooks, i18n, install, store
 from .i18n import status as status_label
 from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
@@ -121,8 +121,27 @@ def next_line(st: str, sess: dict) -> str:
     return card.get("done") or user_text(sess, "last_user")
 
 
-def project_width(rows) -> int:
-    return min(18, max([display_width(s.get("project", "")) for _, s in rows] + [7]) + 1)
+def project_labels(rows) -> dict:
+    """key -> what the PROJECT column says. A project listed more than once gets a tag so you can tell its
+    sessions apart: the branch when they aren't all on one, else the start of the goal."""
+    by_project = {}
+    for _, s in rows:
+        by_project.setdefault(s.get("project") or "?", []).append(s)
+    labels = {}
+    for project, sessions in by_project.items():
+        if len(sessions) == 1:
+            labels[sessions[0]["key"]] = project
+            continue
+        by_branch = len({s.get("branch") or "" for s in sessions}) > 1
+        for s in sessions:
+            tag = s.get("branch") if by_branch else (wrap(user_text(s, "goal"), 12, max_lines=1) or [""])[0]
+            labels[s["key"]] = f"{project} {tag}" if tag else project
+    return labels
+
+
+def project_width(rows, labels=None) -> int:
+    labels = labels or project_labels(rows)
+    return min(26, max([display_width(labels.get(s["key"], "")) for _, s in rows] + [7]) + 1)
 
 
 def ls_header(proj_w: int) -> str:
@@ -133,21 +152,22 @@ def ls_header(proj_w: int) -> str:
 def cmd_ls(args) -> int:
     rows = inbox(args.all)
     n_ideas = len(open_ideas())
-    idea_hint = f"💡 {n_ideas} open idea{'s' if n_ideas != 1 else ''} · `wwi ideas`" if n_ideas else ""
+    idea_hint = i18n.t("ls_ideas", n=n_ideas, s="s" if n_ideas != 1 else "") if n_ideas else ""
     if not rows:
-        print("No agent sessions yet. Run `wwi install`, then use Claude Code or Codex as usual.")
+        print(i18n.t("ls_empty"))
         if idea_hint:
             print(idea_hint)
         return 0
     width = shutil.get_terminal_size((100, 20)).columns
-    proj_w = project_width(rows)
+    labels = project_labels(rows)
+    proj_w = project_width(rows, labels)
     head = ls_header(proj_w)
     print(_dim(head))
     rest = max(20, width - display_width(head) + 4)
     links = focus.links_enabled()
     for i, (st, sess) in enumerate(rows, 1):
         word = _color(fit(status_label(st), 10), COLOR.get(st, "0"))
-        project = fit(sess.get("project", "?"), proj_w)
+        project = fit(labels[sess["key"]], proj_w)
         if links and sess.get("term"):
             project = focus.hyperlink(project, focus.url_for(sess["key"]))
         print(f"{i:>2}  {word}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
@@ -155,9 +175,7 @@ def cmd_ls(args) -> int:
     print()
     if idea_hint:
         print(idea_hint)
-    jump = "click a project or `wwi go N`" if links else "`wwi go N`"
-    print(_dim(f"`wwi show N` for the full card · {jump} to jump to its terminal · "
-               "`++ idea` in Claude Code or `wwi idea \"…\"` to catch a thought"))
+    print(_dim(i18n.t("ls_hint")))
     return 0
 
 

@@ -23,6 +23,27 @@ def project_name(cwd: str) -> str:
     return Path(cwd).name or cwd if cwd else "?"
 
 
+def git_branch(cwd: str) -> str:
+    """The branch checked out in the repo cwd is in, from .git/HEAD (no subprocess: hooks must be fast).
+    "" outside a repo, on a detached HEAD, or on any error."""
+    try:
+        d = Path(cwd).resolve()
+        for folder in (d, *d.parents):
+            git = folder / ".git"
+            if git.is_file():  # a worktree or submodule: "gitdir: <path>"
+                line = git.read_text("utf-8").strip()
+                if not line.startswith("gitdir:"):
+                    return ""
+                git = (folder / line[len("gitdir:"):].strip()).resolve()
+            if git.is_dir():
+                head = (git / "HEAD").read_text("utf-8").strip()
+                prefix = "ref: refs/heads/"
+                return head[len(prefix):] if head.startswith(prefix) else ""
+    except Exception:
+        pass
+    return ""
+
+
 def _sync() -> bool:
     return bool(os.environ.get("WWI_SYNC"))
 
@@ -97,6 +118,7 @@ def handle_claude(payload: dict):
         "cwd": cwd,
         "project": project_name(cwd),
         "transcript_path": payload.get("transcript_path"),
+        "branch": git_branch(cwd),
     }
     now = time.time()
 
@@ -203,6 +225,7 @@ def handle_codex(payload: dict) -> None:
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
         "term": _term(),
+        "branch": git_branch(cwd),
     }
     if not current.get("rollout_path"):
         fields["rollout_path"] = find_codex_rollout(tid)

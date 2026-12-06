@@ -882,6 +882,77 @@ def codex_turn(tid, cwd, ask, prompt="加睡眠目标"):
                                            "input-messages": [prompt], "last-assistant-message": ask})])
 
 
+def fake_repo(path, branch=None, head=None):
+    """A folder with a .git/HEAD on that branch (no git needed)."""
+    git = Path(path) / ".git"
+    git.mkdir(parents=True)
+    (git / "HEAD").write_text(head or f"ref: refs/heads/{branch}\n")
+    return str(path)
+
+
+class SameProject(Base):
+    def test_git_branch(self):
+        root = Path(self.tmp.name)
+        repo = fake_repo(root / "main", "feat/x")
+        (Path(repo) / "src" / "deep").mkdir(parents=True)
+        self.assertEqual(hooks.git_branch(repo), "feat/x")
+        self.assertEqual(hooks.git_branch(os.path.join(repo, "src", "deep")), "feat/x")  # from a subfolder
+        wt_git = Path(repo) / ".git" / "worktrees" / "wt"
+        wt_git.mkdir(parents=True)
+        (wt_git / "HEAD").write_text("ref: refs/heads/fix/y\n")
+        (root / "wt").mkdir()
+        (root / "wt" / ".git").write_text(f"gitdir: {wt_git}\n")  # a worktree's .git is a file
+        self.assertEqual(hooks.git_branch(str(root / "wt")), "fix/y")
+        self.assertEqual(hooks.git_branch(fake_repo(root / "detached", head="3f2a9c0d\n")), "")
+        (root / "plain").mkdir()
+        self.assertEqual(hooks.git_branch(str(root / "plain")), "")
+        self.assertEqual(hooks.git_branch(str(root / "missing")), "")
+
+    def test_hooks_record_the_branch(self):
+        repo = fake_repo(Path(self.tmp.name) / "oura", "feat/sleep")
+        codex_turn("c1", repo, "done.")
+        run_claude_hook({"session_id": "s1", "cwd": repo, "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        self.assertEqual(store.get_session("codex:c1")["branch"], "feat/sleep")
+        self.assertEqual(store.get_session("claude:s1")["branch"], "feat/sleep")
+
+    def ls_projects(self):
+        lines = ls_output().splitlines()
+        start, end = lines[0].index("PROJECT"), lines[0].index("NEXT")  # the header is ASCII: index = column
+
+        def cells(line, a, b):  # the text between display columns a and b
+            out, col = "", 0
+            for ch in line:
+                if a <= col < b:
+                    out += ch
+                col += text.char_width(ch)
+            return out.strip()
+
+        return {cells(l, start, end) for l in lines[1:] if l[:3].strip().isdigit()}
+
+    def test_tag_is_the_branch_when_branches_differ(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "main"), "done.", prompt="修登录页")
+        codex_turn("c2", fake_repo(root / "b" / "app", "feat/pay"), "done.", prompt="加支付")
+        codex_turn("c3", "/p/web", "done.")
+        self.assertEqual(self.ls_projects(), {"app main", "app feat/pay", "web"})
+
+    def test_tag_is_the_goal_when_branches_match(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "main"), "done.", prompt="修登录页")
+        codex_turn("c2", fake_repo(root / "b" / "app", "main"), "done.", prompt="加支付功能和退款流程的所有页面")
+        self.assertEqual(self.ls_projects(), {"app 修登录页", "app 加支付功能…"})
+
+    def test_a_project_listed_once_has_no_tag(self):
+        codex_turn("c1", fake_repo(Path(self.tmp.name) / "app", "main"), "done.")
+        self.assertEqual(self.ls_projects(), {"app"})
+
+    def test_ls_hint_fits_80_columns(self):
+        codex_turn("c1", "/p/web", "done.")
+        for lang in ("en", "zh"):
+            with mock.patch.dict(os.environ, {"WWI_LANG": lang}):
+                self.assertLessEqual(text.display_width(ls_output().splitlines()[-1]), 80)
+
+
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TextualPanel(Base):
     def setUp(self):
@@ -902,6 +973,21 @@ class TextualPanel(Base):
                 await body(a, a.inbox, pilot)
 
         asyncio.run(go())
+
+    def test_rows_of_one_project_carry_a_tag(self):
+        root = Path(self.tmp.name)
+        codex_turn("w1", fake_repo(root / "a" / "web", "main"), "done.")
+        codex_turn("w2", fake_repo(root / "b" / "web", "feat/pay"), "done.")
+
+        async def body(a, scr, pilot):
+            tags = {r.key: r.tag for r in scr.query(self.app_mod.SessionRow)}
+            self.assertEqual(tags["codex:w1"], "main")
+            self.assertEqual(tags["codex:w2"], "feat/pay")
+            self.assertEqual(tags["codex:aa"], "")
+            row = next(r for r in scr.query(self.app_mod.SessionRow) if r.key == "codex:w2")
+            self.assertIn("web feat/pay", row.render().plain)
+
+        self.run_app(body)
 
     def test_select_with_keys_and_mouse(self):
         RowW = self.app_mod.SessionRow

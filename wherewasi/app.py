@@ -63,16 +63,16 @@ class SessionRow(Widget):
     """Two lines: ● project  agent · time, then what's next. The selected row gets a grey background
     and a two-cell bar in its status colour on the left."""
 
-    def __init__(self, st: str, sess: dict, index: int):
+    def __init__(self, st: str, sess: dict, index: int, tag: str = ""):
         super().__init__(classes="row")
-        self.st, self.sess, self.index = st, sess, index
+        self.st, self.sess, self.index, self.tag = st, sess, index, tag
 
     @property
     def key(self) -> str:
         return self.sess["key"]
 
-    def update(self, st: str, sess: dict) -> None:
-        self.st, self.sess = st, sess
+    def update(self, st: str, sess: dict, tag: str = "") -> None:
+        self.st, self.sess, self.tag = st, sess, tag
         self.refresh()
 
     def render(self) -> Text:
@@ -82,7 +82,7 @@ class SessionRow(Widget):
         meta = f"{self.sess.get('agent', '?')} · {cli.ago(self.sess.get('status_since'))}"
         first = Text.assemble(bar, " ", ("● ", color),
                               (one_line(self.sess.get("project")) or "?", f"bold {BRIGHT if mine else TEXT}"),
-                              "  ", (meta, GREY))
+                              (f" {self.tag}" if self.tag else "", TEXT), "  ", (meta, GREY))
         second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
         width = max(1, self.size.width)
         for line in (first, second):
@@ -171,9 +171,11 @@ class InboxScreen(Screen):
     async def draw_list(self) -> None:
         box = self.query_one("#list", VerticalScroll)
         shape = (self.show_all, [(st, s["key"]) for st, s in self.rows])
+        labels = cli.project_labels(self.rows)  # "project tag": the row shows the project bold, then the tag
+        tags = {s["key"]: labels[s["key"]][len(s.get("project") or "?"):].strip() for _, s in self.rows}
         if shape == self._list_shape:  # same sessions in the same places: update in place, no flicker
             for row, (st, sess) in zip(box.query(SessionRow), self.rows):
-                row.update(st, sess)
+                row.update(st, sess, tags[sess["key"]])
         else:
             self._list_shape = shape
             widgets = []
@@ -181,7 +183,7 @@ class InboxScreen(Screen):
                 members = [(i, st, s) for i, (st, s) in enumerate(self.rows) if st in statuses]
                 if members:
                     widgets.append(Static(t(name), classes="group"))
-                    widgets += [SessionRow(st, s, i) for i, st, s in members]
+                    widgets += [SessionRow(st, s, i, tags[s["key"]]) for i, st, s in members]
             if not widgets:
                 widgets = [Static(t("empty"), classes="empty")]
             await box.remove_children()
