@@ -935,6 +935,8 @@ class SameProject(Base):
         codex_turn("c2", fake_repo(root / "b" / "app", "feat/pay"), "done.", prompt="加支付")
         codex_turn("c3", "/p/web", "done.")
         self.assertEqual(self.ls_projects(), {"app main", "app feat/pay", "web"})
+        codex_turn("c4", str(root / "c" / "app"), "done.", prompt="写文档")  # not in a repo: its goal instead
+        self.assertEqual(self.ls_projects(), {"app main", "app feat/pay", "app 写文档", "web"})
 
     def test_tag_is_the_goal_when_branches_match(self):
         root = Path(self.tmp.name)

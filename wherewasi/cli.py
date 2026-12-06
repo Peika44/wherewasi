@@ -134,7 +134,7 @@ def project_labels(rows) -> dict:
             continue
         by_branch = len({s.get("branch") or "" for s in sessions}) > 1
         for s in sessions:
-            tag = s.get("branch") if by_branch else (wrap(user_text(s, "goal"), 12, max_lines=1) or [""])[0]
+            tag = (by_branch and s.get("branch")) or (wrap(user_text(s, "goal"), 12, max_lines=1) or [""])[0]
             labels[s["key"]] = f"{project} {tag}" if tag else project
     return labels
 
