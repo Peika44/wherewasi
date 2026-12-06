@@ -55,7 +55,7 @@ def parse_card(output: str):
 
 
 def pick_backend(cfg: dict) -> str:
-    name = cfg.get("summarizer", "auto")
+    name = cfg.get("summarizer", "heuristic")
     if name != "auto":
         return name
     if os.environ.get("ANTHROPIC_API_KEY"):

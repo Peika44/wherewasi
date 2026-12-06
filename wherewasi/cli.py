@@ -295,7 +295,7 @@ def card_view(st: str, sess: dict) -> dict:
         "zh": zh, "labels": L, "rows": rows,
         "decide": card.get("decide") or "", "options": list(card.get("options") or []),
         "note": sess.get("note") or "", "note_ago": ago(sess.get("note_at")),
-        "ideas": open_ideas(sess.get("project")),
+        "ideas": open_ideas(sess.get("project"), sess.get("cwd") or ""),
         "project": sess.get("project") or "?", "agent": sess.get("agent") or "?", "cwd": sess.get("cwd") or "",
         "status": st, "ago": ago(sess.get("status_since")), "source": sess.get("card_source", "-"), "key": sess["key"],
     }
@@ -423,8 +423,14 @@ def _project_for(cwd: str):
     return "inbox", cwd, None
 
 
-def open_ideas(project=None):
+def open_ideas(project=None, cwd=None):
     ideas = [i for i in store.load_ideas() if not i.get("done_at")]
+    if cwd is not None:
+        # Existing records already contain cwd; no destructive migration needed.
+        # An absent path cannot safely identify one of several same-name projects.
+        return [i for i in ideas if cwd and i.get("cwd")
+                and os.path.realpath(i["cwd"]) == os.path.realpath(cwd)
+                and (project is None or i.get("project") == project)]
     return [i for i in ideas if project is None or i.get("project") == project]
 
 

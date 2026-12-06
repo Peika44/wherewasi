@@ -298,7 +298,11 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     if llm_card:
         llm_card["goal"] = llm_card.get("goal") or card["goal"]
         status = _status_after(key, "needs_you" if llm_card.get("decide") else "idle")
-        store.update_session(key, {"card": llm_card, "card_source": source, "status": status}, if_turn=turn)
+        updated = store.update_session(key, {"card": llm_card, "card_source": source, "status": status}, if_turn=turn)
+        # Notify when the model discovers a wait that the heuristic missed. Merely
+        # rephrasing the same question must not produce a second desktop alert.
+        if updated and do_notify and updated.get("status") == "needs_you" and sess.get("status") != "needs_you":
+            notify.for_session(updated)
 
 
 # ---------------------------------------------------------------- entry
