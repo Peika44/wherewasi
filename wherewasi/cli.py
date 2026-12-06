@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -45,23 +46,41 @@ def claude_ttys():
 
     The pids come from ~/.claude/sessions/<pid>.json; ps says which are alive and on which tty. The session
     ids in those files are not used: they are an undocumented format and are reported to lag after /clear.
-    None (no usable pid files, or ps failed) means nothing is hidden on a guess."""
+    None means nothing is hidden on a guess: no pid files, ps failed, or any file that doesn't look as
+    expected (a format change would otherwise leave out live processes and hide their sessions)."""
     base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "sessions"
     pids = set()
     for p in base.glob("*.json"):
-        try:
-            data = json.loads(p.read_text("utf-8"))
-        except Exception:
-            continue
-        pid = data.get("pid") if isinstance(data, dict) else None
-        if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31:
-            pids.add(pid)
+        pid = _pid_file(p)
+        if pid is None:
+            return None
+        pids.add(pid)
     if not pids:
         return None
     ttys = focus.process_ttys()
     if not ttys:
         return None
     return {ttys[pid] for pid in pids if pid in ttys}
+
+
+def _pid_file(p: Path):
+    """The pid in a <pid>.json Claude Code wrote, or None unless it is a small regular file (not a link or a
+    FIFO), whose "pid" is a plausible number that matches its name."""
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 * 1024:
+            return None
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # swapped for something else since lstat
+                return None
+            data = json.loads(f.read(64 * 1024).decode("utf-8"))
+    except Exception:
+        return None
+    pid = data.get("pid") if isinstance(data, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31 and p.stem == str(pid):
+        return pid
+    return None
 
 
 def gone_claude_sessions(sessions, live_ttys) -> set:
@@ -154,13 +173,34 @@ def project_tags(rows) -> dict:
         by_project.setdefault(s.get("project") or "?", []).append(s)
     tags = {}
     for sessions in by_project.values():
-        by_branch = len(sessions) > 1 and len({s.get("branch") or "" for s in sessions}) > 1
+        branches = {s.get("branch") or "" for s in sessions}
+        by_branch = len(sessions) > 1 and len(branches) > 1
+        named = [b for b in branches if b]
         for s in sessions:
             tag = ""
             if len(sessions) > 1:
-                tag = (by_branch and s.get("branch")) or user_text(s, "goal")
+                branch = s.get("branch") or ""
+                shared = max((shared_prefix([branch, other]) for other in named if other != branch), key=len,
+                             default="")
+                tag = (by_branch and short_branch(branch, shared)) or user_text(s, "goal")
             tags[s["key"]] = (wrap(tag, TAG_MAX, max_lines=1) or [""])[0]
     return tags
+
+
+def shared_prefix(branches) -> str:
+    """The start branch names share, up to the last / - _ or . in it ("feature/payment-")."""
+    if len(branches) < 2:
+        return ""
+    common = os.path.commonprefix(branches)
+    cut = max(common.rfind(ch) for ch in "/-_.")
+    return common[: cut + 1]
+
+
+def short_branch(branch: str, shared: str) -> str:
+    """A branch too long for its tag without the part its siblings share: "…alpha", not "feature/payme…"."""
+    if display_width(branch) <= TAG_MAX or not shared or not branch.startswith(shared) or branch == shared:
+        return branch
+    return "…" + branch[len(shared):]
 
 
 def join_tag(project: str, tag: str, width: int) -> str:

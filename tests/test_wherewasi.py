@@ -458,15 +458,33 @@ class SessionEnd(Base):
         self.assertEqual(len(cli.inbox()), 4)  # no pid files yet: nothing is hidden on a guess
         sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
         sessions.mkdir(parents=True)
-        (sessions / "1.json").write_text(json.dumps({"pid": 4242, "sessionId": "stale-id"}))  # ids are ignored
-        for bad in ({"pid": 0}, {"pid": True}, {"pid": 2 ** 40}, {"pid": "7"}, [], None):
-            (sessions / f"bad{len(list(sessions.iterdir()))}.json").write_text(json.dumps(bad))
-        (sessions / "x.json").write_text("not json")
-        with mock.patch.object(focus, "process_ttys", return_value={4242: "/dev/ttys002", 1: "/dev/ttys001"}):
+        (sessions / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": "stale-id"}))  # ids are ignored
+        ttys = {4242: "/dev/ttys002", 1: "/dev/ttys001"}
+        with mock.patch.object(focus, "process_ttys", return_value=ttys):
             self.assertEqual(sorted(s["key"] for _, s in cli.inbox()), ["claude:new", "claude:no_tty"])
             self.assertIn("ENDED", ls_output("-a"))
         with mock.patch.object(focus, "process_ttys", return_value={}):  # ps failed: can't tell
             self.assertEqual(len(cli.inbox()), 4)
+        # One file that doesn't look as expected (a new format, a stray file) and nothing is hidden: it could be
+        # the live process of a session that would otherwise vanish.
+        for name, body in (("5.json", {"processId": 5}), ("6.json", {"pid": 7}), ("7.json", {"pid": 0}),
+                           ("8.json", {"pid": True}), ("9.json", {"pid": 2 ** 40}), ("10.json", {"pid": "10"}),
+                           ("11.json", []), ("12.json", None), ("13.json", "not json")):
+            bad = sessions / name
+            bad.write_text(body if isinstance(body, str) else json.dumps(body))
+            with mock.patch.object(focus, "process_ttys", return_value=ttys):
+                self.assertEqual(len(cli.inbox()), 4, name)
+            bad.unlink()
+        (sessions / "14.json").symlink_to(sessions / "4242.json")  # a link, even to a good file
+        os.mkfifo(sessions / "15.json")  # reading it would block
+        for name in ("14.json", "15.json"):
+            others = [n for n in ("14.json", "15.json") if n != name]
+            moved = [(sessions / n).rename(sessions / (n + ".off")) for n in others if (sessions / n).exists()]
+            with mock.patch.object(focus, "process_ttys", return_value=ttys):
+                self.assertEqual(len(cli.inbox()), 4, name)
+            for n in others:
+                if (sessions / (n + ".off")).exists():
+                    (sessions / (n + ".off")).rename(sessions / n)
 
     def test_same_terminal(self):
         self.assertTrue(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/a", "program": "x"}))
@@ -933,6 +951,13 @@ class SameProject(Base):
         run_claude_hook({"session_id": "s1", "cwd": repo, "hook_event_name": "UserPromptSubmit", "prompt": "x"})
         self.assertEqual(store.get_session("codex:c1")["branch"], "feat/sleep")
         self.assertEqual(store.get_session("claude:s1")["branch"], "feat/sleep")
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        codex_turn("c2", str(plain), "done.")
+        run_claude_hook({"session_id": "s2", "cwd": str(plain), "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        run_claude_hook({"session_id": "s2", "cwd": str(plain), "hook_event_name": "Stop"})
+        self.assertNotIn("branch", store.get_session("codex:c2"))  # outside a repo nothing is stored
+        self.assertNotIn("branch", store.get_session("claude:s2"))
 
     def ls_projects(self):
         lines = ls_output().splitlines()
@@ -971,6 +996,13 @@ class SameProject(Base):
         projects = self.ls_projects()
         self.assertEqual({p.split()[-1] for p in projects}, {"foo", "bar"})
         self.assertTrue(all(text.display_width(p) <= cli.PROJECT_MAX for p in projects))
+
+    def test_long_branches_show_the_part_that_differs(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "feature/payment-alpha"), "done.")
+        codex_turn("c2", fake_repo(root / "b" / "app", "feature/payment-beta"), "done.")
+        codex_turn("c3", fake_repo(root / "c" / "app", "main"), "done.")
+        self.assertEqual(self.ls_projects(), {"app …alpha", "app …beta", "app main"})
 
     def test_notifications_use_the_status_words(self):
         for lang in ("en", "zh"):

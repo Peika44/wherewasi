@@ -132,7 +132,7 @@ def handle_claude(payload: dict):
         "cwd": cwd,
         "project": project_name(cwd),
         "transcript_path": payload.get("transcript_path"),
-        "branch": git_branch(cwd),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
     }
     now = time.time()
 
@@ -239,7 +239,7 @@ def handle_codex(payload: dict) -> None:
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
         "term": _term(),
-        "branch": git_branch(cwd),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
     }
     if not current.get("rollout_path"):
         fields["rollout_path"] = find_codex_rollout(tid)
