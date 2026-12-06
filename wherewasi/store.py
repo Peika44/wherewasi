@@ -172,13 +172,10 @@ def log_error(where: str) -> None:
 
 
 def load_config() -> dict:
-    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto"}
-    p = home() / "config.json"
-    if p.exists():
-        try:
-            cfg.update(json.loads(p.read_text("utf-8")))
-        except Exception:
-            pass
+    cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto",
+           "notify_backends": ["desktop"], "ntfy_server": "https://ntfy.sh", "ntfy_topic": "", "ntfy_token": "",
+           "ntfy_detail": "minimal"}
+    cfg.update(_config_file())
     env = {
         "summarizer": os.environ.get("WWI_SUMMARIZER"),
         "notify": os.environ.get("WWI_NOTIFY"),
@@ -187,3 +184,44 @@ def load_config() -> dict:
     }
     cfg.update({k: v for k, v in env.items() if v})
     return cfg
+
+
+def _config_file() -> dict:
+    p = home() / "config.json"
+    try:
+        data = json.loads(p.read_text("utf-8")) if p.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(updates: dict) -> dict:
+    """Merge updates into config.json (only what's in the file: environment overrides are not written)."""
+    with locked():
+        data = _config_file()
+        data.update(updates)
+        p = home() / "config.json"
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(tmp, p)
+    return data
+
+
+def claim_push(key: str, signature: str, now: float, min_gap: float) -> bool:
+    """May this session be pushed now? Only when what it says changed, and not twice within min_gap seconds.
+    Claiming records it, so two processes can't both push the same thing."""
+    with locked():
+        p = home() / "pushed.json"
+        try:
+            state = json.loads(p.read_text("utf-8")) if p.exists() else {}
+        except Exception:
+            state = {}
+        last = state.get(key) or {}
+        if last.get("sig") == signature or now - last.get("at", 0) < min_gap:
+            return False
+        state[key] = {"sig": signature, "at": now}
+        state = {k: v for k, v in state.items() if now - v.get("at", 0) < RETENTION_DAYS * 86400}
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+        os.replace(tmp, p)
+        return True

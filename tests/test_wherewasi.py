@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -566,6 +567,125 @@ class CursesPanel(Base):
         self.assertEqual(text.display_width(text.clip("睡眠追踪 abc", 6)), 6)
         self.assertTrue(text.clip("睡眠追踪 abc", 6).startswith("睡眠…"))
         self.assertEqual(text.clip("a  b", 6), "a  b  ")
+
+
+class Phone(Base):
+    ASK = "这周有没有便血？\n1. 有\n2. 没有"
+
+    def setUp(self):
+        super().setUp()
+        os.environ["WWI_NOTIFY"] = "all"
+        store.save_config({"notify_backends": ["ntfy"], "ntfy_topic": "wwi-test"})
+        self.urlopen = mock.patch.object(notify.urllib.request, "urlopen").start()
+        self.clock = [1_000_000.0]
+        mock.patch.object(notify.time, "time", side_effect=lambda: self.clock[0]).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def sent(self):
+        return [c.args[0] for c in self.urlopen.call_args_list]
+
+    def turn(self, ask=ASK):
+        codex_turn("aa", "/p/oura", ask)
+
+    def test_minimal_says_only_who(self):
+        self.turn()
+        (req,) = self.sent()
+        self.assertEqual(req.full_url, "https://ntfy.sh/wwi-test")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.data.decode(), "oura · codex 在等你")
+        self.assertEqual(req.get_header("Title"), "wherewasi")
+        self.assertEqual(req.get_header("Priority"), "high")
+        self.assertEqual(req.get_header("Tags"), "warning,codex")
+        self.assertIsNone(req.get_header("Authorization"))
+        self.assertEqual(self.urlopen.call_args.kwargs["timeout"], 5)
+
+    def test_full_sends_the_question(self):
+        store.save_config({"ntfy_detail": "full", "ntfy_token": "tk_1", "ntfy_server": "https://push.example/"})
+        self.turn()
+        (req,) = self.sent()
+        self.assertEqual(req.full_url, "https://push.example/wwi-test")
+        body = req.data.decode()
+        self.assertIn("便血", body)
+        self.assertIn("1) 有", body)
+        title = req.get_header("Title")
+        self.assertTrue(title.startswith("=?UTF-8?B?"))
+        self.assertEqual(base64.b64decode(title[10:-2]).decode(), "oura · codex 在等你")
+        self.assertEqual(req.get_header("Authorization"), "Bearer tk_1")
+
+    def test_only_changes_and_at_most_once_a_minute(self):
+        self.turn()
+        self.clock[0] += 10
+        self.turn("那先改哪个文件？")  # changed, but 10 s after the last push
+        self.assertEqual(len(self.sent()), 1)
+        self.clock[0] += 120
+        self.turn()  # back to the question that was pushed: nothing new
+        self.assertEqual(len(self.sent()), 1)
+        self.clock[0] += 120
+        self.turn("那先改哪个文件？")
+        self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(self.sent()[1].get_header("Priority"), "high")
+        self.clock[0] += 120
+        self.turn("done.")  # idle now: a status change
+        self.assertEqual(self.sent()[2].get_header("Priority"), "default")
+        codex_turn("bb", "/p/web", "要不要部署？")  # another session isn't held back by this one
+        self.assertEqual(len(self.sent()), 4)
+
+    def test_network_failure_is_logged_not_raised(self):
+        import urllib.error
+
+        self.urlopen.side_effect = urllib.error.URLError("offline")
+        rc, out = run_claude_hook({"session_id": "s1", "cwd": "/p/oura", "hook_event_name": "Notification",
+                                   "message": "Claude needs your permission to use Bash"})
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("ntfy", (store.home() / "error.log").read_text())
+        self.assertIsNotNone(notify.ntfy_post(store.load_config(), "t", "b"))
+
+    def test_hook_sends_from_another_process(self):
+        os.environ.pop("WWI_SYNC")
+        with mock.patch.object(notify.subprocess, "Popen") as popen:
+            rc, out = run_claude_hook({"session_id": "s1", "cwd": "/p/oura", "hook_event_name": "Notification",
+                                       "message": "Claude needs your permission to use Bash"})
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual(self.sent(), [])  # nothing waited on the network inside the hook
+        self.assertEqual(popen.call_args.args[0][-2:], ["_push", "claude:s1"])
+        self.assertEqual(cli.main(["_push", "claude:s1"]), 0)  # what that process does
+        self.assertEqual(self.sent()[0].data.decode(), "oura · claude needs you")
+
+    def test_desktop_still_works_alongside(self):
+        store.save_config({"notify_backends": ["desktop", "ntfy"]})
+        with mock.patch.object(notify, "send") as desktop:
+            self.turn()
+        self.assertTrue(desktop.called)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_setup_and_test(self):
+        store.save_config({"ntfy_topic": "", "notify_backends": ["desktop"]})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["phone", "setup"]), 0)
+        cfg = store.load_config()
+        self.assertRegex(cfg["ntfy_topic"], r"^wwi-[a-z0-9]{24}$")
+        self.assertEqual(cfg["notify_backends"], ["desktop", "ntfy"])
+        self.assertIn(f"https://ntfy.sh/{cfg['ntfy_topic']}", buf.getvalue())
+        with redirect_stdout(io.StringIO()):
+            cli.main(["phone", "setup"])
+        self.assertEqual(store.load_config()["ntfy_topic"], cfg["ntfy_topic"])  # kept unless --new-topic
+        self.assertEqual(store.load_config()["notify_backends"], ["desktop", "ntfy"])
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["phone", "test"]), 0)
+        self.assertIn("Sent", out.getvalue())
+        self.assertEqual(self.sent()[0].get_header("Title"), "wherewasi")
+
+    def test_qr(self):
+        from wherewasi import qr
+
+        url = "https://ntfy.sh/wwi-" + "a" * 24
+        modules = qr.encode(url)
+        self.assertEqual(len(modules), 33)  # version 4
+        self.assertTrue(all(modules[r][c] for r, c in ((0, 0), (0, 6), (6, 0), (6, 6), (0, 32))))  # finders
+        self.assertEqual(len(qr.render(modules)), (33 + 4 + 1) // 2)
+        self.assertIsNone(qr.encode("x" * 300))
 
 
 try:

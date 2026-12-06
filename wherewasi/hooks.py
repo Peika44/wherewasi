@@ -140,7 +140,7 @@ def handle_claude(payload: dict):
         sess = store.update_session(
             key, {**base, "status": "needs_you", "status_since": now, "waiting_reason": trunc(message, 200)}
         )
-        notify.for_session(sess)
+        notify.for_session(sess, in_hook=True)
 
 
 _SAME_TERM = (("tmux_socket", "tmux_pane"), ("wezterm_pane",), ("kitty_window",), ("iterm",), ("tty",))

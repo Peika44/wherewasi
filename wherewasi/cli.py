@@ -354,6 +354,67 @@ def cmd_watch(args) -> int:
         return 0
 
 
+def new_topic() -> str:
+    import secrets
+    import string
+
+    return "wwi-" + "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(24))
+
+
+def cmd_phone(args) -> int:
+    from . import notify
+
+    if args.action == "test":
+        cfg = store.load_config()
+        if not cfg.get("ntfy_topic"):
+            print("No phone set up yet. Run `wwi phone setup` first.")
+            return 1
+        err = notify.ntfy_post(cfg, "wherewasi", "Test push: your agents can reach this phone.", "default", ["tada"])
+        if err:
+            print(f"! The push didn't go through: {err}")
+            return 1
+        print(f"→ Sent to {cfg['ntfy_server'].rstrip('/')}/{cfg['ntfy_topic']}. It should be on your phone now.")
+        return 0
+
+    cfg = store.load_config()
+    topic = args.topic or ("" if args.new_topic else cfg.get("ntfy_topic")) or new_topic()
+    backends = list(cfg.get("notify_backends") or ["desktop"])
+    if "ntfy" not in backends:
+        backends.append("ntfy")
+    updates = {"notify_backends": backends, "ntfy_topic": topic}
+    if args.server:
+        updates["ntfy_server"] = args.server.rstrip("/")
+    if args.token is not None:
+        updates["ntfy_token"] = args.token
+    if args.detail:
+        updates["ntfy_detail"] = args.detail
+    store.save_config(updates)
+    cfg = store.load_config()
+    url = f"{cfg['ntfy_server'].rstrip('/')}/{topic}"
+    print(f"Phone pushes go to ntfy topic {topic}")
+    print(_dim("On a public server the topic name works like a password: anyone who knows it can read your pushes."))
+    print()
+    print(f"Subscribe: {url}")
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        from . import qr
+
+        modules = qr.encode(url)
+        if modules:
+            print()
+            for line in qr.render(modules):
+                print("  " + line)
+    print()
+    print("In the ntfy app: + → subscribe to topic → enter the topic"
+          + ("" if cfg["ntfy_server"].rstrip("/") == "https://ntfy.sh" else f" and server {cfg['ntfy_server']}")
+          + ", or scan the code.")
+    if cfg.get("ntfy_detail") == "full":
+        print("Pushes include the question and options (ntfy_detail: full).")
+    else:
+        print("Pushes say only which project needs you. `wwi phone setup --detail full` adds the question text.")
+    print("`wwi phone test` sends a test push.")
+    return 0
+
+
 _INSTALLERS = {"claude": (install.install_claude, install.uninstall_claude),
                "codex": (install.install_codex, install.uninstall_codex),
                "links": (install.install_links, install.uninstall_links)}
@@ -392,6 +453,11 @@ def main(argv=None) -> int:
             hooks.work(argv[1], int(argv[2]), "--notify" in argv)
         except Exception:
             store.log_error("worker")
+        return 0
+    if argv[:1] == ["_push"] and len(argv) >= 2:
+        from . import notify
+
+        notify.push_session(store.get_session(argv[1]))  # never raises
         return 0
     if argv[:1] == ["_open"] and len(argv) >= 2:
         try:
@@ -438,6 +504,15 @@ def main(argv=None) -> int:
     s.add_argument("-n", "--interval", type=float, default=2.0)
     s.add_argument("--plain", action="store_true", help="the simpler curses panel (no Textual)")
     s.set_defaults(func=cmd_watch)
+
+    s = sub.add_parser("phone", help="push notifications to your phone through ntfy: `wwi phone setup`, `wwi phone test`")
+    s.add_argument("action", choices=["setup", "test"])
+    s.add_argument("--server", help="ntfy server (default https://ntfy.sh)")
+    s.add_argument("--topic", help="use this topic instead of a random one")
+    s.add_argument("--new-topic", action="store_true", help="make a new random topic even if one is set")
+    s.add_argument("--token", help="access token, for a server of your own")
+    s.add_argument("--detail", choices=["minimal", "full"], help="minimal (default): just who needs you")
+    s.set_defaults(func=cmd_phone)
 
     for name, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):
         s = sub.add_parser(name, help=f"{name} hooks for Claude Code and/or Codex, and the wwi:// link handler")

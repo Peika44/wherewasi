@@ -114,6 +114,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
 | `wwi watch` | The inbox as a live panel for a spare pane: arrows or the mouse to pick, Enter or double-click to jump, `i` for an idea. |
+| `wwi phone setup` / `wwi phone test` | Push to your phone through [ntfy](https://ntfy.sh) when an agent needs you. |
 | `wwi clear --older-than 1` | Forget old sessions. |
 
 When an agent needs you, a desktop notification tells you which project and what it's asking. On macOS,
