@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wherewasi import cli, focus, hooks, install, notify, store, summarize, text, tui  # noqa: E402
+from wherewasi import cli, focus, hooks, i18n, install, notify, store, summarize, text, tui  # noqa: E402
 
 
 def write_transcript(path, entries):
@@ -48,6 +48,7 @@ class Base(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": os.path.join(self.tmp.name, "claude"),
             "CODEX_HOME": os.path.join(self.tmp.name, "codex"),
             "NO_COLOR": "1",
+            "WWI_LANG": "en",
         })
         self.env.start()
         os.environ.pop("WWI_INTERNAL", None)
@@ -252,7 +253,7 @@ class Cli(Base):
         with redirect_stdout(io.StringIO()) as out:
             cli.main(["ls"])
         lines = out.getvalue().splitlines()
-        self.assertIn("WAITING", lines[1])
+        self.assertIn("NEEDS YOU", lines[1])
         self.assertIn("oura", lines[1])
         self.assertIn("RUNNING", lines[2])
         with redirect_stdout(io.StringIO()) as out:
@@ -266,6 +267,46 @@ class Cli(Base):
         with redirect_stdout(io.StringIO()):
             cli.main(["note", "回来先跑测试"])
         self.assertEqual(store.get_session("codex:n1")["note"], "回来先跑测试")
+
+    def test_one_name_per_status_in_the_ui_language(self):
+        self.assertEqual(i18n.status("needs_you"), "NEEDS YOU")
+        with mock.patch.dict(os.environ, {"WWI_LANG": "auto", "LC_ALL": "", "LC_MESSAGES": "", "LANG": "zh_CN.UTF-8"}):
+            self.assertEqual(i18n.status("needs_you"), "在等你")
+            self.assertEqual(i18n.phrase("idle"), "轮到你")
+            store.save_config({"lang": 123})
+            self.assertEqual(i18n.status("idle"), "轮到你")  # a value that isn't a string: auto
+            store.save_config({"lang": "en"})
+            os.environ.pop("WWI_LANG")
+            self.assertEqual(i18n.status("working"), "RUNNING")  # the config file wins over the locale
+        for lang in ("en", "zh"):
+            self.assertEqual(set(i18n.UI[lang]), set(i18n.UI["en"]))
+            self.assertEqual(set(i18n.STATUS[lang]), {"needs_you", "idle", "working", "ended"})
+
+    def test_wrap(self):
+        self.assertEqual(text.wrap("The quick brown fox jumps", 10), ["The quick", "brown fox", "jumps"])
+        self.assertEqual(text.wrap("推到 main（782f0f6、ae9c03c）", 14), ["推到 main（", "782f0f6、", "ae9c03c）"])
+        self.assertEqual(text.wrap("abc def。ghi", 7), ["abc", "def。", "ghi"])  # 。 never starts a line
+        self.assertEqual(text.wrap("one two three four", 8, max_lines=2), ["one two", "three…"])
+        self.assertEqual(text.wrap("", 10), [])
+
+    def test_show_wraps_under_the_label(self):
+        cwd = "/p/" + "very-long-folder-name/" * 4 + "oura"
+        store.add_idea("周报里加一个咖啡因截止时间的提醒，按每天最后一杯的时间画在睡眠曲线旁边", "oura",
+                       context="睡眠和静息心率的周报" * 4)
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "w1" * 18, "cwd": cwd,
+                                               "input-messages": ["加睡眠目标、每周总结和肠胃记录" * 6],
+                                               "last-assistant-message": "done"})])
+        with mock.patch.object(cli.shutil, "get_terminal_size", return_value=os.terminal_size((50, 20))), \
+                redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "1"])
+        lines = out.getvalue().splitlines()
+        goal = [l for l in lines[3:] if l.strip()][:3]
+        self.assertTrue(goal[0].startswith("目标"))
+        self.assertTrue(goal[1].startswith(" " * 10) and goal[1].strip())
+        self.assertIn("咖啡因", out.getvalue())  # the idea is there,
+        self.assertTrue(lines[-1].startswith("card:"))  # and the footer,
+        too_wide = [l for l in lines if text.display_width(l) > 50]  # and every line fits, title and path too
+        self.assertEqual(too_wide, [])
 
     def test_fit_handles_wide_chars(self):
         self.assertEqual(text.display_width(text.fit("睡眠目标睡眠目标", 9)), 9)
@@ -409,6 +450,42 @@ class SessionEnd(Base):
                              "source": "startup"})
         self.assertNotEqual(store.get_session("claude:old")["status"], "ended")
 
+    def test_a_session_whose_terminal_has_no_claude_or_a_newer_one_is_ended(self):
+        self.prompt("gone", "/p/oura", {"tty": "/dev/ttys001"})
+        self.prompt("old", "/p/web", {"tty": "/dev/ttys002"})
+        self.prompt("new", "/p/web", {"tty": "/dev/ttys002"})
+        self.prompt("no_tty", "/p/api", {})
+        self.assertEqual(len(cli.inbox()), 4)  # no pid files yet: nothing is hidden on a guess
+        sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": "stale-id"}))  # ids are ignored
+        ttys = {4242: "/dev/ttys002", 1: "/dev/ttys001"}
+        with mock.patch.object(focus, "process_ttys", return_value=ttys):
+            self.assertEqual(sorted(s["key"] for _, s in cli.inbox()), ["claude:new", "claude:no_tty"])
+            self.assertIn("ENDED", ls_output("-a"))
+        with mock.patch.object(focus, "process_ttys", return_value={}):  # ps failed: can't tell
+            self.assertEqual(len(cli.inbox()), 4)
+        # One file that doesn't look as expected (a new format, a stray file) and nothing is hidden: it could be
+        # the live process of a session that would otherwise vanish.
+        for name, body in (("5.json", {"processId": 5}), ("6.json", {"pid": 7}), ("7.json", {"pid": 0}),
+                           ("8.json", {"pid": True}), ("9.json", {"pid": 2 ** 40}), ("10.json", {"pid": "10"}),
+                           ("11.json", []), ("12.json", None), ("13.json", "not json")):
+            bad = sessions / name
+            bad.write_text(body if isinstance(body, str) else json.dumps(body))
+            with mock.patch.object(focus, "process_ttys", return_value=ttys):
+                self.assertEqual(len(cli.inbox()), 4, name)
+            bad.unlink()
+        (sessions / "14.json").symlink_to(sessions / "4242.json")  # a link, even to a good file
+        os.mkfifo(sessions / "15.json")  # reading it would block
+        for name in ("14.json", "15.json"):
+            others = [n for n in ("14.json", "15.json") if n != name]
+            moved = [(sessions / n).rename(sessions / (n + ".off")) for n in others if (sessions / n).exists()]
+            with mock.patch.object(focus, "process_ttys", return_value=ttys):
+                self.assertEqual(len(cli.inbox()), 4, name)
+            for n in others:
+                if (sessions / (n + ".off")).exists():
+                    (sessions / (n + ".off")).rename(sessions / n)
+
     def test_same_terminal(self):
         self.assertTrue(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/a", "program": "x"}))
         self.assertFalse(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/b"}))
@@ -537,7 +614,7 @@ class CursesPanel(Base):
         self.assertIn("web", lines[3])
         self.assertTrue(lines[4].startswith("─"))
         self.assertTrue(any("要你决定" in l for l in lines[5:]))
-        self.assertEqual(lines[23].strip(), tui.HELP)
+        self.assertEqual(lines[23].strip(), tui.help_line())
         # columns line up whatever the project name's width
         col = [text.display_width(l[: l.index("codex")]) for l in lines[2:4]]
         self.assertEqual(col[0], col[1])
@@ -547,7 +624,7 @@ class CursesPanel(Base):
         panel, scr = self.draw(24, 90)
         (st0, _), (st1, _) = panel.rows
         start = 2 + 4  # marker, then "NN  "
-        w0, w1 = start + len(cli.LABEL[st0]), start + len(cli.LABEL[st1])
+        w0, w1 = start + text.display_width(cli.status_label(st0)), start + text.display_width(cli.status_label(st1))
         self.assertEqual(scr.attrs(2, start, w0), {panel.sel_status[st0]})
         self.assertEqual(scr.attrs(3, start, w1), {panel.status[st1]})
         self.assertEqual(scr.attrs(2, 0, start) | scr.attrs(2, w0, 80), {panel.sel_attr})  # the rest: grey bar, no red
@@ -558,7 +635,7 @@ class CursesPanel(Base):
         panel, scr = self.draw(7, 60)
         self.assertIn("睡眠追踪", scr.line(2))
         self.assertIn("web", scr.line(3))
-        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.HELP, 59).strip())
+        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.help_line(), 59).strip())
         self.assertEqual(tui.layout(5, 2, 0), (2, 0, 0))
         self.assertEqual(tui.layout(4, 5, 4), (1, 4, 0))
         self.assertEqual(tui.layout(30, 2, 1, extra=1), (2, 0, 24))
@@ -713,6 +790,7 @@ class Phone(Base):
         codex_turn("aa", "/p/oura", ask)
 
     def test_minimal_says_only_who(self):
+        os.environ["WWI_LANG"] = "zh"
         self.turn()
         (req,) = self.sent()
         self.assertEqual(req.full_url, "https://ntfy.sh/wwi-test")
@@ -726,6 +804,7 @@ class Phone(Base):
 
     def test_full_sends_the_question(self):
         store.save_config({"ntfy_detail": "full", "ntfy_token": "tk_1", "ntfy_server": "https://push.example/"})
+        os.environ["WWI_LANG"] = "zh"
         self.turn()
         (req,) = self.sent()
         self.assertEqual(req.full_url, "https://push.example/wwi-test")
@@ -835,6 +914,115 @@ def codex_turn(tid, cwd, ask, prompt="加睡眠目标"):
                                            "input-messages": [prompt], "last-assistant-message": ask})])
 
 
+def fake_repo(path, branch=None, head=None):
+    """A folder with a .git/HEAD on that branch (no git needed)."""
+    git = Path(path) / ".git"
+    git.mkdir(parents=True)
+    (git / "HEAD").write_text(head or f"ref: refs/heads/{branch}\n")
+    return str(path)
+
+
+class SameProject(Base):
+    def test_git_branch(self):
+        root = Path(self.tmp.name)
+        repo = fake_repo(root / "main", "feat/x")
+        (Path(repo) / "src" / "deep").mkdir(parents=True)
+        self.assertEqual(hooks.git_branch(repo), "feat/x")
+        self.assertEqual(hooks.git_branch(os.path.join(repo, "src", "deep")), "feat/x")  # from a subfolder
+        wt_git = Path(repo) / ".git" / "worktrees" / "wt"
+        wt_git.mkdir(parents=True)
+        (wt_git / "HEAD").write_text("ref: refs/heads/fix/y\n")
+        (root / "wt").mkdir()
+        (root / "wt" / ".git").write_text(f"gitdir: {wt_git}\n")  # a worktree's .git is a file
+        self.assertEqual(hooks.git_branch(str(root / "wt")), "fix/y")
+        self.assertEqual(hooks.git_branch(fake_repo(root / "detached", head="3f2a9c0d\n")), "")
+        self.assertEqual(hooks.git_branch(fake_repo(root / "evil", head="ref: refs/heads/a\x1b[31mb\n")), "")
+        fifo_repo = root / "fifo"
+        (fifo_repo / ".git").mkdir(parents=True)
+        os.mkfifo(fifo_repo / ".git" / "HEAD")  # opening it to read would block for ever
+        self.assertEqual(hooks.git_branch(str(fifo_repo)), "")
+        (root / "plain").mkdir()
+        self.assertEqual(hooks.git_branch(str(root / "plain")), "")
+        self.assertEqual(hooks.git_branch(str(root / "missing")), "")
+
+    def test_hooks_record_the_branch(self):
+        repo = fake_repo(Path(self.tmp.name) / "oura", "feat/sleep")
+        codex_turn("c1", repo, "done.")
+        run_claude_hook({"session_id": "s1", "cwd": repo, "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        self.assertEqual(store.get_session("codex:c1")["branch"], "feat/sleep")
+        self.assertEqual(store.get_session("claude:s1")["branch"], "feat/sleep")
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        codex_turn("c2", str(plain), "done.")
+        run_claude_hook({"session_id": "s2", "cwd": str(plain), "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        run_claude_hook({"session_id": "s2", "cwd": str(plain), "hook_event_name": "Stop"})
+        self.assertNotIn("branch", store.get_session("codex:c2"))  # outside a repo nothing is stored
+        self.assertNotIn("branch", store.get_session("claude:s2"))
+
+    def ls_projects(self):
+        lines = ls_output().splitlines()
+        start, end = lines[0].index("PROJECT"), lines[0].index("NEXT")  # the header is ASCII: index = column
+
+        def cells(line, a, b):  # the text between display columns a and b
+            out, col = "", 0
+            for ch in line:
+                if a <= col < b:
+                    out += ch
+                col += text.char_width(ch)
+            return out.strip()
+
+        return {cells(l, start, end) for l in lines[1:] if l[:3].strip().isdigit()}
+
+    def test_tag_is_the_branch_when_branches_differ(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "main"), "done.", prompt="修登录页")
+        codex_turn("c2", fake_repo(root / "b" / "app", "feat/pay"), "done.", prompt="加支付")
+        codex_turn("c3", "/p/web", "done.")
+        self.assertEqual(self.ls_projects(), {"app main", "app feat/pay", "web"})
+        codex_turn("c4", str(root / "c" / "app"), "done.", prompt="写文档")  # not in a repo: its goal instead
+        self.assertEqual(self.ls_projects(), {"app main", "app feat/pay", "app 写文档", "web"})
+
+    def test_tag_is_the_goal_when_branches_match(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "main"), "done.", prompt="修登录页")
+        codex_turn("c2", fake_repo(root / "b" / "app", "main"), "done.", prompt="加支付功能和退款流程的所有页面")
+        self.assertEqual(self.ls_projects(), {"app 修登录页", "app 加支付功能和…"})
+
+    def test_a_long_project_name_gives_way_to_the_tag(self):
+        root = Path(self.tmp.name)
+        name = "project-with-a-very-long-name"
+        codex_turn("c1", fake_repo(root / "a" / name, "foo"), "done.")
+        codex_turn("c2", fake_repo(root / "b" / name, "bar"), "done.")
+        projects = self.ls_projects()
+        self.assertEqual({p.split()[-1] for p in projects}, {"foo", "bar"})
+        self.assertTrue(all(text.display_width(p) <= cli.PROJECT_MAX for p in projects))
+
+    def test_long_branches_show_the_part_that_differs(self):
+        root = Path(self.tmp.name)
+        codex_turn("c1", fake_repo(root / "a" / "app", "feature/payment-alpha"), "done.")
+        codex_turn("c2", fake_repo(root / "b" / "app", "feature/payment-beta"), "done.")
+        codex_turn("c3", fake_repo(root / "c" / "app", "main"), "done.")
+        self.assertEqual(self.ls_projects(), {"app …alpha", "app …beta", "app main"})
+
+    def test_notifications_use_the_status_words(self):
+        for lang in ("en", "zh"):
+            with mock.patch.dict(os.environ, {"WWI_LANG": lang}):
+                for st in ("needs_you", "idle"):
+                    self.assertEqual(i18n.phrase(st), i18n.status(st).lower())
+                    title, _ = notify.push_message({"project": "oura", "agent": "codex", "status": st})
+                    self.assertEqual(title, "wherewasi")
+
+    def test_a_project_listed_once_has_no_tag(self):
+        codex_turn("c1", fake_repo(Path(self.tmp.name) / "app", "main"), "done.")
+        self.assertEqual(self.ls_projects(), {"app"})
+
+    def test_ls_hint_fits_80_columns(self):
+        codex_turn("c1", "/p/web", "done.")
+        for lang in ("en", "zh"):
+            with mock.patch.dict(os.environ, {"WWI_LANG": lang}):
+                self.assertLessEqual(text.display_width(ls_output().splitlines()[-1]), 80)
+
+
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TextualPanel(Base):
     def setUp(self):
@@ -855,6 +1043,35 @@ class TextualPanel(Base):
                 await body(a, a.inbox, pilot)
 
         asyncio.run(go())
+
+    def test_rows_of_one_project_carry_a_tag(self):
+        root = Path(self.tmp.name)
+        codex_turn("w1", fake_repo(root / "a" / "web", "main"), "done.")
+        codex_turn("w2", fake_repo(root / "b" / "web", "feat/pay"), "done.")
+
+        async def body(a, scr, pilot):
+            tags = {r.key: r.tag for r in scr.query(self.app_mod.SessionRow)}
+            self.assertEqual(tags["codex:w1"], "main")
+            self.assertEqual(tags["codex:w2"], "feat/pay")
+            self.assertEqual(tags["codex:aa"], "")
+            row = next(r for r in scr.query(self.app_mod.SessionRow) if r.key == "codex:w2")
+            self.assertIn("web feat/pay", row.render().plain)
+
+        self.run_app(body)
+
+    def test_a_long_project_name_gives_way_to_the_tag_in_the_panel(self):
+        root = Path(self.tmp.name)
+        name = "project-with-a-really-very-long-name-indeed"
+        codex_turn("w1", fake_repo(root / "a" / name, "main"), "done.")
+        codex_turn("w2", fake_repo(root / "b" / name, "feat/pay"), "done.")
+
+        async def body(a, scr, pilot):
+            row = next(r for r in scr.query(self.app_mod.SessionRow) if r.key == "codex:w2")
+            first = row.render().plain.splitlines()[0]
+            self.assertIn("feat/pay", first)
+            self.assertIn("codex", first)
+
+        self.run_app(body, size=(70, 30))
 
     def test_select_with_keys_and_mouse(self):
         RowW = self.app_mod.SessionRow

@@ -8,6 +8,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -21,6 +23,39 @@ from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrap
 
 def project_name(cwd: str) -> str:
     return Path(cwd).name or cwd if cwd else "?"
+
+
+def git_branch(cwd: str) -> str:
+    """The branch checked out in the repo cwd is in, from .git/HEAD (no subprocess: hooks must be fast).
+    "" outside a repo, on a detached HEAD, or on any error."""
+    try:
+        d = Path(cwd).resolve()
+        for folder in (d, *d.parents):
+            git = folder / ".git"
+            if git.is_file():  # a worktree or submodule: "gitdir: <path>"
+                line = _small_file(git)
+                if not line.startswith("gitdir:"):
+                    return ""
+                git = (folder / line[len("gitdir:"):].strip()).resolve()
+            if git.is_dir():
+                head = _small_file(git / "HEAD")
+                prefix = "ref: refs/heads/"
+                branch = head[len(prefix):] if head.startswith(prefix) else ""
+                return branch if _BRANCH.fullmatch(branch) else ""
+    except Exception:
+        pass
+    return ""
+
+
+_BRANCH = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]{1,200}")  # what git allows, roughly; no control characters
+
+
+def _small_file(p: Path, limit: int = 4096) -> str:
+    """A regular file's text, at most limit bytes: a FIFO or a huge file must not hold up a hook."""
+    if not stat.S_ISREG(os.stat(p).st_mode):
+        return ""
+    with open(p, "rb") as f:
+        return f.read(limit).decode("utf-8", "replace").strip()
 
 
 def _sync() -> bool:
@@ -97,6 +132,7 @@ def handle_claude(payload: dict):
         "cwd": cwd,
         "project": project_name(cwd),
         "transcript_path": payload.get("transcript_path"),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
     }
     now = time.time()
 
@@ -203,6 +239,7 @@ def handle_codex(payload: dict) -> None:
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
         "term": _term(),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
     }
     if not current.get("rollout_path"):
         fields["rollout_path"] = find_codex_rollout(tid)

@@ -13,9 +13,14 @@ import sys
 from contextlib import redirect_stdout
 
 from . import cli, focus, store
+from .i18n import t
 from .text import clip, display_width, fit, trunc
 
-HELP = "↑↓ 选择 · ⏎ 跳过去 · 空格 卡片 · i 记想法 · a 全部 · q 退出"
+
+
+def help_line() -> str:
+    return (f"↑↓ {t('k_select')} · ⏎ {t('k_jump')} · {t('k_space')} {t('k_full')} · i {t('k_idea')} · "
+            f"a {t('k_all')} · q {t('k_quit')}")
 
 
 # ---------------------------------------------------------------- pure parts (tested)
@@ -29,12 +34,12 @@ def move(rows, sel_key, delta):
     return keys[max(0, min(len(keys) - 1, i + delta))]
 
 
-def row_parts(i, st, sess, width, proj_w=16):
+def row_parts(i, st, sess, width, proj_w=16, project=None):
     """(number, status word, the rest) of one list row, the same columns as `wwi ls`, width display cells."""
-    word = cli.LABEL.get(st, st)
+    word = cli.status_label(st)
     pre = f"{i:>2}  "
     head = " " * max(0, 10 - display_width(word)) + f"{cli.ago(sess.get('status_since')):>4}  " \
-        f"{sess.get('agent', '?'):<7}{fit(sess.get('project', '?'), proj_w)} "
+        f"{sess.get('agent', '?'):<7}{fit(project or sess.get('project', '?'), proj_w)} "
     used = display_width(pre + word + head)
     return pre, word, head + fit(cli.next_line(st, sess), max(0, width - used))
 
@@ -175,7 +180,7 @@ class Panel:
         bottom = []  # the lines above the key hints
         if self.typing is not None:
             proj = (self.selected()[1] or {}).get("project") or "inbox"
-            bottom = [(f" 💡 ({proj}) {self.typing}▏   ⏎ 保存 · esc 取消", c.A_BOLD)]
+            bottom = [(f" 💡 ({proj}) {self.typing}▏   {t('idea_keys')}", c.A_BOLD)]
         elif self.message:
             bottom = [(" " + self.message, 0)]
 
@@ -183,17 +188,18 @@ class Panel:
             for y, line in enumerate(self.card[: max(0, h - 3 - len(bottom))], 2):
                 self.put(y, 1, line, c.A_BOLD if y == 2 else 0)
         elif not self.rows:
-            self.put(2, 1, "No agent sessions yet. Use Claude Code or Codex and they show up here.")
+            self.put(2, 1, t("empty"))
         else:
             self.draw_list(h, w, len(bottom))
 
         for n, (text, attr) in enumerate(bottom):
             self.put(h - 1 - len(bottom) + n, 0, text, attr)
-        self.put(h - 1, 0, " " + HELP, self.grey)
+        self.put(h - 1, 0, " " + help_line(), self.grey)
         self.scr.refresh()
 
     def draw_list(self, h, w, extra):
-        proj_w = cli.project_width(self.rows)
+        labels = cli.project_labels(self.rows)
+        proj_w = cli.project_width(self.rows, labels)
         self.put(1, 2, cli.ls_header(proj_w), self.grey)
         sel_i = [s["key"] for _, s in self.rows].index(self.sel)
         shown, top, left = layout(h, len(self.rows), sel_i, extra)
@@ -201,7 +207,7 @@ class Panel:
             st, sess = self.rows[i]
             mine = i == sel_i
             base = self.sel_attr if mine else 0
-            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w)
+            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w, labels.get(sess["key"]))
             self.put(y, 0, "▶ " if mine else "  ", base)
             x = 2
             self.put(y, x, pre, base)
@@ -235,7 +241,7 @@ class Panel:
         c = self.c
         if k in ("\n", "\r", c.KEY_ENTER):
             idea = save_idea(self.typing, self.selected()[1])
-            self.message = f"💡 #{idea['id']} saved ({idea['project']})" if idea else ""
+            self.message = t("idea_saved", id=idea["id"], project=idea["project"]) if idea else ""
             self.typing = None
         elif k in ("\x1b",):
             self.typing = None

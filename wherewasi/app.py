@@ -13,6 +13,7 @@ import os
 import subprocess
 from typing import Optional
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -24,6 +25,8 @@ from textual.widget import Widget
 from textual.widgets import Input, Rule, Static
 
 from . import cli, focus
+from .i18n import t
+from .text import fit
 from .tui import save_idea
 
 # Colour only says status; everything else is a grey. Fixed dark, whatever the terminal's theme.
@@ -31,8 +34,8 @@ RED, YELLOW, GREEN = "#e5484d", "#e9b949", "#46a758"
 BG, RAISED, SELECTED, LINE = "#161618", "#1e1e21", "#2a2a2e", "#3a3a40"
 TEXT, BRIGHT, GREY, DIM = "#d4d4d8", "#ffffff", "#8b8b94", "#5c5c66"
 STATUS_COLOR = {"needs_you": RED, "idle": YELLOW, "working": GREEN, "ended": DIM}
-GROUPS = (("等你", ("needs_you", "idle")), ("在跑", ("working",)), ("已结束", ("ended",)))
-KEYS = (("↑↓", "选择"), ("⏎", "跳过去"), ("空格", "卡片全屏"), ("i", "记想法"), ("a", "全部"), ("q", "退出"))
+GROUPS = (("waiting", ("needs_you", "idle")), ("running", ("working",)), ("ended", ("ended",)))  # i18n keys
+KEYS = (("↑↓", "k_select"), ("⏎", "k_jump"), ("k_space", "k_full"), ("i", "k_idea"), ("a", "k_all"), ("q", "k_quit"))
 NARROW = 100  # below this many columns the card goes under the list
 
 
@@ -43,7 +46,8 @@ def one_line(s) -> str:
 def summary_text(rows, n_ideas: int) -> Text:
     waiting = sum(st in ("needs_you", "idle") for st, _ in rows)
     running = sum(st == "working" for st, _ in rows)
-    return Text.assemble(("● ", RED), (f"{waiting} 等你", TEXT), "   ", ("● ", GREEN), (f"{running} 在跑", TEXT),
+    return Text.assemble(("● ", RED), (f"{waiting} {t('waiting')}", TEXT), "   ",
+                         ("● ", GREEN), (f"{running} {t('running')}", TEXT),
                          "   ", (f"💡 {n_ideas}", YELLOW))
 
 
@@ -52,7 +56,8 @@ def keys_text() -> Text:
     for n, (key, what) in enumerate(KEYS):
         if n:
             parts.append(("  ·  ", DIM))
-        parts += [(f" {key} ", f"#1c1c1f on #a8a8b0"), (f" {what}", GREY)]
+        key = t(key) if key.startswith("k_") else key
+        parts += [(f" {key} ", "#1c1c1f on #a8a8b0"), (f" {t(what)}", GREY)]
     return Text.assemble(" ", *parts)
 
 
@@ -60,16 +65,16 @@ class SessionRow(Widget):
     """Two lines: ● project  agent · time, then what's next. The selected row gets a grey background
     and a two-cell bar in its status colour on the left."""
 
-    def __init__(self, st: str, sess: dict, index: int):
+    def __init__(self, st: str, sess: dict, index: int, tag: str = ""):
         super().__init__(classes="row")
-        self.st, self.sess, self.index = st, sess, index
+        self.st, self.sess, self.index, self.tag = st, sess, index, tag
 
     @property
     def key(self) -> str:
         return self.sess["key"]
 
-    def update(self, st: str, sess: dict) -> None:
-        self.st, self.sess = st, sess
+    def update(self, st: str, sess: dict, tag: str = "") -> None:
+        self.st, self.sess, self.tag = st, sess, tag
         self.refresh()
 
     def render(self) -> Text:
@@ -77,11 +82,15 @@ class SessionRow(Widget):
         color = STATUS_COLOR.get(self.st, GREY)
         bar = Text("  ", style=f"on {color}") if mine else Text("  ")
         meta = f"{self.sess.get('agent', '?')} · {cli.ago(self.sess.get('status_since'))}"
-        first = Text.assemble(bar, " ", ("● ", color),
-                              (one_line(self.sess.get("project")) or "?", f"bold {BRIGHT if mine else TEXT}"),
-                              "  ", (meta, GREY))
-        second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
         width = max(1, self.size.width)
+        # the project name gives way first, so the tag that tells sessions apart stays readable
+        room = width - 5 - 2 - cell_len(meta) - (cell_len(self.tag) + 1 if self.tag else 0)
+        project = one_line(self.sess.get("project")) or "?"
+        if self.tag and cell_len(project) > room:
+            project = fit(project, max(4, room)).rstrip()
+        first = Text.assemble(bar, " ", ("● ", color), (project, f"bold {BRIGHT if mine else TEXT}"),
+                              (f" {self.tag}" if self.tag else "", TEXT), "  ", (meta, GREY))
+        second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
         for line in (first, second):
             line.truncate(width, overflow="ellipsis")
         return Text("\n").join([first, second])
@@ -103,9 +112,9 @@ class IdeaScreen(ModalScreen[Optional[str]]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="idea-box"):
-            yield Static(Text.assemble(("💡 记想法", f"bold {BRIGHT}"), (f"  {self.project}", GREY)))
-            yield Input(placeholder="想到什么写什么", id="idea-input")
-            yield Static(Text("⏎ 保存 · esc 取消", style=DIM))
+            yield Static(Text.assemble((t("idea_title"), f"bold {BRIGHT}"), (f"  {self.project}", GREY)))
+            yield Input(placeholder=t("idea_placeholder"), id="idea-input")
+            yield Static(Text(t("idea_keys"), style=DIM))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value)
@@ -168,19 +177,20 @@ class InboxScreen(Screen):
     async def draw_list(self) -> None:
         box = self.query_one("#list", VerticalScroll)
         shape = (self.show_all, [(st, s["key"]) for st, s in self.rows])
+        tags = cli.project_tags(self.rows)
         if shape == self._list_shape:  # same sessions in the same places: update in place, no flicker
             for row, (st, sess) in zip(box.query(SessionRow), self.rows):
-                row.update(st, sess)
+                row.update(st, sess, tags[sess["key"]])
         else:
             self._list_shape = shape
             widgets = []
             for name, statuses in GROUPS:
                 members = [(i, st, s) for i, (st, s) in enumerate(self.rows) if st in statuses]
                 if members:
-                    widgets.append(Static(name, classes="group"))
-                    widgets += [SessionRow(st, s, i) for i, st, s in members]
+                    widgets.append(Static(t(name), classes="group"))
+                    widgets += [SessionRow(st, s, i, tags[s["key"]]) for i, st, s in members]
             if not widgets:
-                widgets = [Static("还没有 agent 会话。用 Claude Code 或 Codex，它们会出现在这里。", classes="empty")]
+                widgets = [Static(t("empty"), classes="empty")]
             await box.remove_children()
             await box.mount_all(widgets)
         self.mark_selected()
@@ -213,7 +223,7 @@ class InboxScreen(Screen):
             return
         where = (v["cwd"] or "").replace(os.path.expanduser("~"), "~", 1)
         box.border_title = f"[b {BRIGHT}]{escape(v['project'])}[/]  [{GREY}]{escape(v['agent'])} · {escape(where)}[/]"
-        box.border_subtitle = f"[{STATUS_COLOR.get(st, GREY)}]●[/] [{GREY}]{escape(cli.LABEL.get(st, st))} · {v['ago']}[/]"
+        box.border_subtitle = f"[{STATUS_COLOR.get(st, GREY)}]●[/] [{GREY}]{escape(cli.status_label(st))} · {v['ago']}[/]"
         L = v["labels"]
         widgets = [self.field(label, value) for _, label, value in v["rows"]]
         if v["decide"]:
@@ -222,7 +232,7 @@ class InboxScreen(Screen):
                 widgets.append(Static(Text.assemble((f"{i}", f"bold {BRIGHT}"), ("  ", ""), (one_line(opt), TEXT)),
                                       classes="option"))
         if v["note"]:
-            widgets.append(self.field(L["note"], Text.assemble((v["note"], TEXT), (f"  {v['note_ago']} 前", DIM))))
+            widgets.append(self.field(L["note"], Text.assemble((v["note"], TEXT), ("  " + t("ago", ago=v["note_ago"]), DIM))))
         if v["ideas"]:
             widgets.append(Rule(classes="sep"))
             widgets.append(Static(Text("💡 " + L["ideas"], style=f"bold {TEXT}"), classes="ideas-title"))
@@ -302,7 +312,7 @@ class InboxScreen(Screen):
         def saved(text) -> None:
             idea = save_idea(text or "", sess)
             if idea:
-                self.say(f"💡 #{idea['id']} 已记下（{idea['project']}）")
+                self.say(t("idea_saved", id=idea["id"], project=idea["project"]))
                 self.run_worker(self.reload(), exclusive=True, group="reload")
                 self.run_worker(self.draw_card(force=True), exclusive=True, group="card")
 

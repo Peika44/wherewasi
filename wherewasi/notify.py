@@ -18,8 +18,8 @@ import sys
 import time
 import urllib.request
 
-from . import focus, store
-from .text import has_cjk, trunc
+from . import focus, i18n, store
+from .text import trunc
 
 PUSH_GAP = 60  # seconds between two pushes for one session
 
@@ -72,8 +72,7 @@ def for_session(sess: dict, in_hook: bool = False) -> None:
     backends = cfg.get("notify_backends") or ["desktop"]
     if "desktop" in backends:
         card = sess.get("card") or {}
-        label = "needs you" if status == "needs_you" else "your turn"
-        title = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {label}"
+        title = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {i18n.phrase(status)}"
         body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or "finished a turn"
         send(title, body, sess.get("key", ""))
     if "ntfy" in backends and cfg.get("ntfy_topic"):
@@ -98,12 +97,7 @@ def push_message(sess: dict, detail: str = "minimal"):
     """(title, body). minimal never includes anything the agent or you wrote."""
     card = sess.get("card") or {}
     status = sess.get("status")
-    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
-    if status == "needs_you":
-        label = "在等你" if zh else "needs you"
-    else:
-        label = "轮到你了" if zh else "your turn"
-    line = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {label}"
+    line = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {i18n.phrase(status)}"
     if detail != "full":
         return "wherewasi", line
     body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or line
