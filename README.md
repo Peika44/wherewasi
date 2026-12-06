@@ -15,6 +15,8 @@ handles all three:
 - **It keeps your stray ideas.** Type `++ idea` in Claude Code, or run `wwi idea "…"` anywhere. The idea
   waits on the right project's card.
 
+Scope and priorities: [docs/VISION.md](docs/VISION.md)
+
 ```
 $ wwi
  #  STATUS     AGO  AGENT  PROJECT         NEXT

@@ -1,0 +1,95 @@
+# wherewasi: vision and scope
+
+Read this before adding a feature. If a feature doesn't fit here, it probably belongs in another tool.
+
+## What it is
+
+wherewasi helps one person keep track of several coding agents at once. It doesn't run agents and it
+doesn't decide anything for you. It answers three questions:
+
+1. **Which agent needs me?**
+2. **Where did I leave off with it?**
+3. **What was that idea I just had?**
+
+The pain it exists for: you work with one agent, forget the other, and switching back costs minutes of
+remembering. Every feature should make a switch cheaper or make sure you don't miss one.
+
+## Who it's for
+
+Developers who run two or more terminal agents (Claude Code, Codex, …) in parallel, often on an always-on
+machine, and check on them from a laptop or a phone.
+
+## Principles
+
+- **The hooks stay invisible.** Each one returns in about 0.1 s, prints nothing that isn't a hook decision,
+  never fails the agent, and uses only the standard library.
+- **Local first.** State lives in `~/.wherewasi`. Nothing leaves the machine unless you chose a summarizer or
+  a push service, and private text is only pushed if you opt in.
+- **Glanceable.** A card is read in a few seconds, in the language you use with the agent.
+- **wherewasi never answers for you.** It can carry your answer to an agent; it doesn't decide it.
+- **Degrade quietly.** If a terminal, notifier or model isn't there, the rest still works.
+
+## Scope
+
+### Core (make these excellent)
+
+| Area | What |
+|---|---|
+| Status | Accurate state for every session: waiting on you, your turn, running, limited, ended |
+| Cards | Goal, what was done, what it's stuck on, the decision it needs and its options |
+| Ideas | Catch a thought in one step, filed under the right project, shown when you return |
+| Getting back | Jump to the agent's terminal; later, answer it without switching |
+| Notifications | Desktop and phone, only when something changed, never noisy |
+
+### Out of scope (use existing tools)
+
+- **Running and managing agents** (worktrees, diffs, many-session launchers): Agent of Empires, Codeman and
+  similar tools already do this. `wwi new` stays a thin convenience, not a launcher platform.
+- **A remote terminal or chat client for the phone:** Claude Code Remote Control and CC Pocket exist.
+  wherewasi points you to them.
+
+### Borderline (decide case by case)
+
+- **Orchestrating agents** (`wwi task`: spec → implement → independent review → you decide). This is a
+  different product. Prove the process as a skill first; if it ships, it ships as an optional module that the
+  core doesn't depend on.
+- **A web or mobile view** (`wwi serve`). In scope as a view of the inbox, cards and ideas. Sending prompts
+  from it is a remote-execution surface: private network and authentication are required, not optional.
+
+## Checklist for a new feature
+
+1. Which of the three questions does it answer? If none, stop.
+2. Does it make a switch cheaper, or stop you from missing one?
+3. Does it keep the hooks fast, silent and standard-library only?
+4. Does it work without a GUI (for example over SSH on an always-on Mac)?
+5. Does any text leave the machine? If so, is it opt-in?
+6. Can it be verified for real, not only with mocks? Write down what wasn't.
+
+## Current priorities (December 2026)
+
+1. **Use it for real before adding more.** Run it on the Mac mini for a week. Verify the paths only tested
+   with mocks: tmux jumps, real ntfy pushes, scanning the QR code, `wwi://` links, the Codex notify chain.
+   Judge ten real cards: is a glance enough to resume? Catch friction with `++`.
+2. **0.2.0.** Bump the version, add a CHANGELOG and a tag. Put a one-line pitch, the `wwi watch` screenshot and
+   a three-line install at the top of the README. Use `claude remote-control` in the docs. Decide whether the
+   curses panel stays (two panels double every UI change). Check the PyPI name before publishing.
+3. **Next features, in order:**
+   1. See Codex questions asked in the middle of a turn (Codex lifecycle hooks). This was the original pain.
+   2. Usage-limit tracking: a `limited` status and a push when the limit resets.
+   3. Answer from the inbox or the phone: pick an option on the card and wherewasi types it into the agent's
+      tmux pane, after checking the screen still shows that question.
+4. **Later:** `wwi serve`, a menu-bar app, Gemini CLI and OpenCode, `wwi task` as an optional module.
+
+---
+
+## 中文摘要
+
+wherewasi 帮一个人同时管好几个 coding agent，只回答三个问题：哪个在等我、我刚才做到哪了、我刚才想到了什么。
+它不跑 agent，也不替你做决定。
+
+- **核心**：状态准确、卡片好用、想法不丢、能快速回到 agent、通知不吵。
+- **不做**：agent 运行平台、手机上的远程终端。这些交给现有工具。
+- **边界**：`wwi task` 流水线先用 skill 验证，真要做就做成可选模块；`wwi serve` 可以做，但发 prompt 必须走私有网络并加认证。
+
+加新功能前，先过一遍上面的检查清单。当前优先级是：先在 mini 上真实使用一周，然后发 0.2.0，再按顺序做
+Codex 中途提问、额度恢复提醒、从收件箱或手机直接回答。
