@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -587,7 +588,12 @@ class FakeTmux:
                 pane = args[args.index("-t") + 1]
                 if pane not in self.panes:
                     return subprocess.CompletedProcess(cmd, 1, "", f"can't find pane: {pane}")
-                out = pane if args[-1] == "#{pane_id}" else self.panes[pane]
+                if args[-1] == "#{pane_id}":
+                    out = pane
+                elif "pane_current_command" in args[-1]:
+                    out = f"{getattr(self, 'command', 'claude')}\t{getattr(self, 'tty', '')}"
+                else:
+                    out = self.panes[pane]
             else:
                 out = self.current
         elif args[0] == "has-session":
@@ -596,6 +602,8 @@ class FakeTmux:
             out = ""
         elif args[0] == "capture-pane":
             out = getattr(self, "screen", "")
+        elif args[0] == "send-keys":
+            rc = getattr(self, "send_rc", 0)
         return subprocess.CompletedProcess(cmd, rc, out + "\n", "")
 
     def ran(self, verb):
@@ -740,6 +748,20 @@ class LimitTimes(unittest.TestCase):
                          at("2026-12-06 19:00", "UTC"))
         self.assertEqual(limits.parse_reset("try again at Nov 27th, 2026 2:33 AM (UTC)", sat), at("2026-11-27 02:33", "UTC"))
 
+    def test_no_zone_follows_this_machines_daylight_saving(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+            time.tzset()
+            try:
+                now = at("2026-12-05 10:00", "America/Los_Angeles")  # winter (PST); April is PDT
+                got = limits.parse_reset("resets Apr 26 7:30pm", now)
+            finally:
+                pass
+        time.tzset()
+        self.assertEqual(got, datetime(2027, 4, 26, 19, 30, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
+
     def test_no_zone_means_this_machine(self):
         from datetime import datetime
 
@@ -775,7 +797,7 @@ def stop_failure(sid, cwd, transcript="", text="", error="rate_limit", term=None
         return run_claude_hook(payload)
 
 
-class Limits(Base):
+class LimitBase(Base):
     def setUp(self):
         super().setUp()
         self.pushed = []
@@ -791,6 +813,27 @@ class Limits(Base):
         dst.write_text((FIXTURES / name).read_text())
         return str(dst)
 
+
+    def limit_two(self, zh=True, reset_in=3 * 3600, term=None):
+        t0 = time.time()
+        msg = time.strftime("You've hit your session limit · resets %I:%M%p", time.localtime(t0 + reset_in))
+        for sid, proj in (("a", "oura"), ("b", "stock_tracking")):
+            self.prompt(sid, f"/p/{proj}", "加睡眠目标" if zh else "add sleep goals", term=term)
+            stop_failure(sid, f"/p/{proj}", "", msg.replace(" 0", " "), term=term)
+        return store.read_state("pending_wakes")["claude:session"]["resets_at"]
+
+    def fake_clock(self, start):
+        clock = [start]
+        sleeps = []
+
+        def sleep(sec):
+            sleeps.append(sec)
+            clock[0] += sec
+
+        return clock, sleeps, (lambda: clock[0]), sleep
+
+
+class Limits(LimitBase):
     def test_real_transcripts(self):
         info = limits.from_transcript(str(FIXTURES / "rate_limit_2.1.221.jsonl"))
         self.assertEqual(info["type"], "session")
@@ -820,10 +863,13 @@ class Limits(Base):
         self.assertEqual([st for st, _ in cli.inbox()], ["idle", "limited", "working"])
         line = [l for l in ls_output().splitlines() if "stock_tracking" in l][0]
         self.assertIn("LIMITED", line)
-        self.assertRegex(line, r"resets 10:10pm · \d+h\d\dm|resets 10:10pm · \d+m")
+        # 10:10pm in Los Angeles, shown in this machine's time zone (UTC on CI: 6:10am)
+        local = limits.clock(sess["limit"]["resets_at"])
+        self.assertIn(time.strftime("%H:%M", time.gmtime(sess["limit"]["resets_at"])), ("05:10", "06:10"))
+        self.assertRegex(line, rf"resets {re.escape(local)} · (\d+h\d\dm|\d+m)$")
         v = cli.card_view("limited", sess)
         self.assertEqual(v["rows"][0][:2], ("limit", "额度"))
-        self.assertTrue(v["rows"][0][2].startswith("5 小时额度 · resets 10:10pm"))
+        self.assertTrue(v["rows"][0][2].startswith(f"5 小时额度 · resets {local}"))
         ep = store.read_state("pending_wakes")["claude:session"]
         self.assertEqual(ep["sessions"], ["claude:s1"])
 
@@ -842,8 +888,9 @@ class Limits(Base):
     def test_hook_starts_one_waiter_per_limit(self):
         os.environ.pop("WWI_SYNC")
         msg = "You've hit your session limit · resets 11:59pm"
-        with mock.patch.object(limits.subprocess, "Popen") as popen, mock.patch.object(hooks, "spawn_worker"):
-            popen.return_value.pid = os.getpid()  # "alive"
+        with mock.patch.object(limits.subprocess, "Popen") as popen, mock.patch.object(hooks, "spawn_worker"), \
+                mock.patch.object(limits, "_alive", side_effect=lambda pid, ep="": pid == 4242):
+            popen.return_value.pid = 4242
             for sid in ("a", "b"):
                 self.prompt(sid, f"/p/{sid}")
                 rc, out = stop_failure(sid, f"/p/{sid}", "", msg)
@@ -859,24 +906,6 @@ class Limits(Base):
         self.assertEqual(group["matcher"], "rate_limit")
         install.uninstall_claude()
         self.assertNotIn("StopFailure", json.loads(p.read_text()).get("hooks", {}))
-
-    def limit_two(self, zh=True, reset_in=3 * 3600, term=None):
-        t0 = time.time()
-        msg = time.strftime("You've hit your session limit · resets %I:%M%p", time.localtime(t0 + reset_in))
-        for sid, proj in (("a", "oura"), ("b", "stock_tracking")):
-            self.prompt(sid, f"/p/{proj}", "加睡眠目标" if zh else "add sleep goals", term=term)
-            stop_failure(sid, f"/p/{proj}", "", msg.replace(" 0", " "), term=term)
-        return store.read_state("pending_wakes")["claude:session"]["resets_at"]
-
-    def fake_clock(self, start):
-        clock = [start]
-        sleeps = []
-
-        def sleep(sec):
-            sleeps.append(sec)
-            clock[0] += sec
-
-        return clock, sleeps, (lambda: clock[0]), sleep
 
     def test_one_push_for_all_then_one_when_back(self):
         resets = self.limit_two()
@@ -954,12 +983,71 @@ class Limits(Base):
         self.limit_two(reset_in=3600)
         store.edit_state("pending_wakes", lambda st: st["claude:session"].update(pid=2 ** 22 + 12345))
         os.environ.pop("WWI_SYNC")
-        with mock.patch.object(limits.subprocess, "Popen") as popen:
-            popen.return_value.pid = os.getpid()
+        with mock.patch.object(limits.subprocess, "Popen") as popen, \
+                mock.patch.object(limits, "_alive", side_effect=lambda pid, ep="": pid == 4242):
+            popen.return_value.pid = 4242
             ls_output()
             ls_output()
         self.assertEqual(popen.call_count, 1)
         self.assertEqual(self.pushed, [])
+
+    def test_a_reused_pid_is_not_our_waiter(self):
+        self.assertFalse(limits._alive(os.getpid(), "claude:session"))  # this test process: not a waiter
+        self.assertFalse(limits._alive(2 ** 22 + 12345, "claude:session"))
+        ps = mock.Mock(stdout="/usr/bin/python3 -m wherewasi _wake claude:session\n")
+        with mock.patch.object(limits.subprocess, "run", return_value=ps):
+            self.assertTrue(limits._alive(os.getpid(), "claude:session"))
+            self.assertFalse(limits._alive(os.getpid(), "claude:weekly"))
+        self.limit_two(reset_in=3600)
+        store.edit_state("pending_wakes", lambda st: st["claude:session"].update(
+            pid=os.getpid(), hit_pushed=True, resets_at=time.time() - 60))
+        ls_output()
+        self.assertEqual(self.pushed, ["Claude 额度恢复了：oura、stock_tracking 可以继续"])
+
+    def test_hooks_catch_up_too(self):
+        self.limit_two(reset_in=3600)
+        store.edit_state("pending_wakes", lambda st: st["claude:session"].update(
+            pid=None, hit_pushed=True, resets_at=time.time() - 60))
+        run_claude_hook({"session_id": "zz", "cwd": "/p/x", "hook_event_name": "SessionEnd"})
+        self.assertEqual(self.pushed, ["Claude 额度恢复了：oura、stock_tracking 可以继续"])
+
+    def test_a_crash_while_recovering_is_retried(self):
+        self.limit_two(reset_in=3600)
+        real = store.update_session
+        calls = []
+
+        def flaky(key, *a, **kw):
+            calls.append(key)
+            if len(calls) == 3:  # after the first session moved, before the second
+                raise OSError("disk full")
+            return real(key, *a, **kw)
+        with mock.patch.object(limits.store, "update_session", side_effect=flaky):
+            with self.assertRaises(OSError):
+                limits.recover("claude:session")
+        ep = store.read_state("pending_wakes")["claude:session"]
+        self.assertFalse(ep.get("done"))
+        self.assertEqual(self.pushed, [])
+        self.assertEqual(limits.recover("claude:session"), [])  # another process holds the lease for now
+        store.edit_state("pending_wakes", lambda st: st["claude:session"].update(recovering_at=time.time() - 3600))
+        self.assertEqual(sorted(limits.recover("claude:session")), ["claude:a", "claude:b"])
+        self.assertEqual(self.pushed, ["Claude 额度恢复了：oura、stock_tracking 可以继续"])
+        self.assertTrue(store.read_state("pending_wakes")["claude:session"]["done"])
+
+    def test_another_limit_is_not_lifted(self):
+        self.limit_two()
+        stop_failure("b", "/p/stock_tracking", "", "You've hit your weekly limit · resets Mon 12:00am")
+        limits.recover("claude:session")
+        self.assertEqual(self.pushed, ["Claude 额度恢复了：oura 可以继续"])
+        self.assertEqual(store.get_session("claude:b")["status"], "limited")
+        self.assertEqual(store.get_session("claude:b")["limit"]["type"], "weekly")
+
+    def test_idle_nag_keeps_it_limited(self):
+        self.limit_two()
+        run_claude_hook({"session_id": "a", "cwd": "/p/oura", "hook_event_name": "Notification",
+                         "message": "Claude is waiting for your input", "notification_type": "idle_prompt"})
+        self.assertEqual(store.get_session("claude:a")["status"], "limited")
+        limits.recover("claude:session")
+        self.assertIn("oura", self.pushed[-1])
 
     def test_resumed_by_hand_is_left_alone(self):
         self.limit_two()
@@ -969,12 +1057,17 @@ class Limits(Base):
         self.assertEqual(store.get_session("claude:a")["status"], "working")
 
 
+RULE = "─" * 30
 SCREENS = {
     "limit and empty prompt": ("  ⎿  You've hit your session limit · resets 10:10pm\n\n"
-                               "────────────────────\n> \n────────────────────\n  ? for shortcuts", True),
+                               f"{RULE}\n> \n{RULE}\n  ? for shortcuts", True),
     "boxed empty prompt": ("You've hit your 5-hour limit\n╭──────────╮\n│ >        │\n╰──────────╯", True),
-    "empty prompt, limit scrolled away": ("● Done.\n\n> \n", True),
-    "something typed": ("  ⎿  You've hit your session limit\n> half a thought\n", False),
+    "empty box, limit scrolled away": (f"● Done.\n\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ auto mode on", True),
+    "something typed": (f"  ⎿  You've hit your session limit\n{RULE}\n> half a thought\n{RULE}", False),
+    "a second line typed": (f"{RULE}\n> \n  already typed second line\n{RULE}", False),
+    "a shell after it": ("> \nme@mini ~/code % rm ", False),
+    "a bare > ": ("> ", False),
+    "no rules around it": ("● Done.\n\n> \n", False),
     "a menu": (" Do you want to proceed?\n ❯ 1. Yes\n   2. No\n> \n", False),
     "a numbered picker": ("❯ 1. Resume\n  2. New\n", False),
     "a confirm": ("Overwrite? (y/n)\n> \n", False),
@@ -983,19 +1076,20 @@ SCREENS = {
 }
 
 
-class AutoContinue(Limits):
+class AutoContinue(LimitBase):
     def test_screens(self):
         for name, (screen, ok) in SCREENS.items():
             self.assertIs(limits.screen_ready(screen), ok, name)
 
-    def run_reset(self, screen, panes=("%7",), enabled=True):
+    def run_reset(self, screen, panes=("%7",), enabled=True, **tmux_attrs):
         mock.patch.object(focus, "_which", side_effect=lambda n: "/opt/homebrew/bin/" + n).start()
         tmux = FakeTmux({p: "agents" for p in panes})
         tmux.screen = screen
+        tmux.__dict__.update(tmux_attrs)
         mock.patch.object(focus, "_run", tmux).start()
         if enabled:
             store.save_config({"limit_auto_continue": True})
-        self.limit_two(term={"tmux_socket": "/tmp/tmux-501/default", "tmux_pane": "%7"})
+        self.limit_two(term={"tmux_socket": "/tmp/tmux-501/default", "tmux_pane": "%7", "tty": "/dev/ttys004"})
         limits.recover("claude:session")
         return tmux
 
@@ -1020,6 +1114,26 @@ class AutoContinue(Limits):
         tmux = self.run_reset(SCREENS["limit and empty prompt"][0], panes=())
         self.assertEqual(tmux.ran("send-keys") + tmux.ran("capture-pane"), [])
         self.assertEqual(len(self.pushed), 1)
+
+    def test_pane_now_running_a_shell(self):
+        tmux = self.run_reset(SCREENS["limit and empty prompt"][0], command="zsh")
+        self.assertEqual(tmux.ran("send-keys") + tmux.ran("capture-pane"), [])
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_pane_id_reused_on_another_tty(self):
+        tmux = self.run_reset(SCREENS["limit and empty prompt"][0], command="2.1.337", tty="/dev/ttys099")
+        self.assertEqual(tmux.ran("send-keys") + tmux.ran("capture-pane"), [])
+
+    def test_claude_by_its_version_name_on_the_same_tty(self):
+        tmux = self.run_reset(SCREENS["limit and empty prompt"][0], command="2.1.337", tty="/dev/ttys004")
+        self.assertEqual(len(tmux.ran("send-keys")), 4)
+
+    def test_send_keys_failing_is_not_reported_as_done(self):
+        tmux = self.run_reset(SCREENS["limit and empty prompt"][0], send_rc=1)
+        self.assertEqual(len(tmux.ran("send-keys")), 2)  # tried once per session, stopped after the text
+        self.assertEqual(self.pushed, ["Claude 额度恢复了：oura、stock_tracking 可以继续"])
+        self.assertEqual([e["why"] for e in self.events() if e.get("event") == "auto_continue_failed"],
+                         ["typing", "typing"])
 
     def test_off_by_default(self):
         tmux = self.run_reset(SCREENS["limit and empty prompt"][0], enabled=False)

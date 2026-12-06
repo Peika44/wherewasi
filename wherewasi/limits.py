@@ -59,6 +59,8 @@ _WHEN = re.compile(
 
 
 def _zone(name):
+    """The named zone, or None: naive datetimes in the machine's local time, which Python converts with the
+    system's own rules, daylight saving included (a fixed UTC offset would be an hour off across a change)."""
     if name:
         try:
             from zoneinfo import ZoneInfo
@@ -66,7 +68,7 @@ def _zone(name):
             return ZoneInfo(name)
         except Exception:
             pass
-    return datetime.now().astimezone().tzinfo  # the machine's own zone
+    return None
 
 
 def parse_reset(text: str, now=None):
@@ -110,7 +112,7 @@ def parse_reset(text: str, now=None):
                     dt += timedelta(days=7)
             elif dt <= now_dt:
                 dt += timedelta(days=1)
-            dt = dt.replace(tzinfo=tz)  # keep the wall-clock time across a DST change
+            dt = dt.replace(tzinfo=tz)  # keep the wall-clock time across a DST change (None stays local)
     except ValueError:
         return None
     return int(dt.timestamp())
@@ -222,7 +224,9 @@ def type_label(kind: str, zh: bool) -> str:
 
 # ---------------------------------------------------------------- waiting
 
-def _alive(pid) -> bool:
+def _alive(pid, episode: str = "") -> bool:
+    """Is this pid still our waiter for this episode? After a restart the pid can belong to anything else,
+    so check its command line too."""
     if not pid:
         return False
     try:
@@ -230,13 +234,23 @@ def _alive(pid) -> bool:
     except ProcessLookupError:
         return False
     except Exception:
-        return True
-    return True
+        pass  # exists, owned by someone else: let ps decide
+    try:
+        cmd = subprocess.run(["ps", "-p", str(int(pid)), "-o", "command="], capture_output=True, text=True,
+                             timeout=2).stdout
+    except Exception:
+        return True  # can't tell: don't start a second waiter
+    return "_wake" in cmd and (not episode or episode in cmd)
+
+
+def episode_id(agent: str, info: dict) -> str:
+    """Sessions on the same limit of the same account wait together."""
+    return f"{agent}:{info.get('type') or 'limit'}"
 
 
 def start(key: str, agent: str, info: dict) -> None:
     """Add a session to the wait for its limit; start the waiter unless one is running."""
-    episode = f"{agent}:{info.get('type') or 'limit'}"
+    episode = info.get("episode") or episode_id(agent, info)
 
     def add(state):
         ep = state.get(episode)
@@ -246,7 +260,7 @@ def start(key: str, agent: str, info: dict) -> None:
         if key not in ep["sessions"]:
             ep["sessions"].append(key)
         ep["resets_at"] = info["resets_at"]
-        return not _alive(ep.get("pid"))
+        return not _alive(ep.get("pid"), episode)
 
     if store.edit_state(STATE, add):
         spawn(episode)
@@ -338,7 +352,7 @@ def catch_up() -> None:
     """Run by every wwi command: restart waiters that died (a reboot, say). One that's due fires at once."""
     state = store.read_state(STATE)
     for episode, ep in state.items():
-        if ep.get("done") or _alive(ep.get("pid")):
+        if ep.get("done") or _alive(ep.get("pid"), episode):
             continue
         if os.environ.get("WWI_SYNC"):
             if ep.get("resets_at", 0) <= time.time():
@@ -386,36 +400,59 @@ def announce(episode: str) -> None:
     notify.broadcast(line, "default", ["hourglass"])
 
 
+LEASE = 10 * 60  # a recovery that hasn't finished in this long (the process died) can be taken over
+
+
+def _take_lease(episode: str) -> bool:
+    def upd(state):
+        ep = state.get(episode)
+        if not ep or ep.get("done") or time.time() - ep.get("recovering_at", 0) < LEASE:
+            return False
+        ep["recovering_at"] = time.time()
+        ep["recovering_pid"] = os.getpid()
+        return True
+    return store.edit_state(STATE, upd)
+
+
+def _held_by(episode: str, sess: dict) -> bool:
+    """Is this session still stopped on this limit (and not on another one it hit since)?"""
+    lim = sess.get("limit") or {}
+    return sess.get("status") == "limited" and lim.get("episode", episode) == episode
+
+
 def recover(episode: str, early: bool = False) -> list:
     """The limit is over: sessions still stuck on it go back to YOUR TURN, with one push for all of them.
-    Returns their keys."""
-    if not _claim(episode, "done"):
+    Returns their keys. Marked done only at the end, so a crash halfway is retried by catch_up."""
+    if not _take_lease(episode):
         return []
     ep = _episode(episode) or {}
     now = time.time()
-    back = []
+    done_keys = list(ep.get("back") or [])  # a retry after a crash: the sessions it had already moved
     for key in ep.get("sessions", []):
-        sess = store.get_session(key)
-        if not sess or sess.get("status") != "limited":
-            continue  # resumed by hand, or ended
-        lim = dict(sess.get("limit") or {}, recovered_at=now, early=early)
-        back.append(store.update_session(key, {"status": "idle", "status_since": now, "limit": lim}))
+        sess = store.update_session(key, {"status": "idle", "status_since": now},
+                                    only_if=lambda s: _held_by(episode, s))
+        if sess:  # resumed by hand, ended or on another limit: left alone
+            store.update_session(key, {"limit": dict(sess.get("limit") or {}, recovered_at=now, early=early)})
+            if key not in done_keys:
+                done_keys.append(key)
+                _set(episode, back=done_keys)
+    back = [s for s in (store.get_session(k) for k in done_keys) if s]
+    if back:
+        from . import notify
+
+        zh = _zh(back)
+        agent = _agent_name(ep.get("agent", ""))
+        line = (f"{agent} 额度恢复了：{_names(back, True)} 可以继续" if zh
+                else f"{agent} limit reset: {_names(back, False)} can continue")
+        notify.broadcast(line, "high", ["white_check_mark"])
+        if store.load_config().get("limit_auto_continue"):
+            for sess in back:
+                if auto_continue(sess):
+                    notify.broadcast(f"已自动继续 {sess.get('project')}" if zh
+                                     else f"Auto-continued {sess.get('project')}", "default", ["arrow_forward"])
     store.append_event({"event": "limit_reset", "episode": episode, "sessions": [s["key"] for s in back],
                         "early": early})
-    if not back:
-        return []
-    from . import notify
-
-    zh = _zh(back)
-    agent = _agent_name(ep.get("agent", ""))
-    line = (f"{agent} 额度恢复了：{_names(back, True)} 可以继续" if zh
-            else f"{agent} limit reset: {_names(back, False)} can continue")
-    notify.broadcast(line, "high", ["white_check_mark"])
-    if store.load_config().get("limit_auto_continue"):
-        for sess in back:
-            if auto_continue(sess):
-                notify.broadcast(f"已自动继续 {sess.get('project')}" if zh else f"Auto-continued {sess.get('project')}",
-                                 "default", ["arrow_forward"])
+    _set(episode, done=True, done_at=time.time())
     return [s["key"] for s in back]
 
 
@@ -424,38 +461,62 @@ def recover(episode: str, early: bool = False) -> list:
 _MENU = re.compile(r"^\s*[│┃|]?\s*[❯›>]\s*\d+[.)]|do you want|esc to cancel|enter to (select|confirm)|\(y/n\)|\[y/n\]",
                    re.I | re.M)
 _PROMPT = re.compile(r"^\s*[│┃|]?\s*[>❯›](?:\s(.*?))?\s*[│┃|]?\s*$")
+_RULE = re.compile(r"^\s*[─━═╭╮╰╯┌┐└┘\-]{8,}\s*$|^\s*[╰└][─━]+[╯┘]\s*$|^\s*[╭┌][─━]+[╮┐]\s*$")
 _LIMIT_TEXT = re.compile(r"hit your .{0,40}limit|limit reached|resets \d", re.I)
+_AGENT_COMMAND = re.compile(r"^(claude|node|\d+\.\d+\.\d+)$")  # Claude Code runs as claude, node or its version
 
 
 def screen_ready(screen: str) -> bool:
-    """Is the agent sitting at its prompt after the limit, with nothing typed and no menu open?"""
+    """Is the agent sitting at an empty Claude Code input box, with no menu open?
+
+    The input box is a prompt line between two rules (or inside a box). The last one on screen must be
+    empty, and nothing but its closing rule and footer may come after it: that rules out a shell prompt,
+    a second line already typed, and anything that merely looks like "> "."""
     lines = [l.rstrip() for l in (screen or "").splitlines() if l.strip()]
-    tail = "\n".join(lines[-20:])
-    if not tail or _MENU.search(tail):
+    tail = lines[-20:]
+    if not tail or _MENU.search("\n".join(tail)):
         return False
-    prompts = [m for m in (_PROMPT.match(l) for l in lines[-20:]) if m]
-    if not prompts:
+    idx = [i for i, l in enumerate(tail) if _PROMPT.match(l) and not _RULE.match(l)]
+    if not idx:
         return False
-    typed = (prompts[-1].group(1) or "").strip()
-    return not typed
+    i = idx[-1]
+    if (_PROMPT.match(tail[i]).group(1) or "").strip():
+        return False  # something is typed
+    above = tail[i - 1] if i > 0 else ""
+    below = tail[i + 1] if i + 1 < len(tail) else ""
+    return bool(_RULE.match(above) and _RULE.match(below))
+
+
+def _pane_runs_agent(base, pane: str, term: dict) -> bool:
+    """The pane id can outlive the agent (or be reused): check it's still Claude Code on the same tty."""
+    out = focus._run(base + ["display", "-p", "-t", pane, "#{pane_current_command}\t#{pane_tty}"]).stdout.strip()
+    command, _, tty = out.partition("\t")
+    if not _AGENT_COMMAND.match(command.strip()):
+        return False
+    return not term.get("tty") or not tty or tty.strip() == term["tty"]
 
 
 def auto_continue(sess: dict) -> bool:
     """Type "continue" + Enter into the session's tmux pane, if the screen shows it's safe. Never raises."""
     term = sess.get("term") or {}
     pane = term.get("tmux_pane")
+    event = {"key": sess.get("key"), "pane": pane}
     try:
         base = focus.tmux_pane_alive(term) if pane else None
-        if not base:
+        if not base or not _pane_runs_agent(base, pane, term):
+            store.append_event({**event, "event": "auto_continue_skipped", "why": "no agent pane"})
             return False
         screen = focus._run(base + ["capture-pane", "-p", "-t", pane]).stdout
         if not screen_ready(screen):
-            store.append_event({"event": "auto_continue_skipped", "key": sess["key"], "pane": pane})
+            store.append_event({**event, "event": "auto_continue_skipped", "why": "screen"})
             return False
-        focus._run(base + ["send-keys", "-t", pane, "-l", "continue"])
-        focus._run(base + ["send-keys", "-t", pane, "Enter"])
-        store.append_event({"event": "auto_continue", "key": sess["key"], "pane": pane,
-                            "limit_text": bool(_LIMIT_TEXT.search(screen))})
+        if focus._run(base + ["send-keys", "-t", pane, "-l", "continue"]).returncode != 0:
+            store.append_event({**event, "event": "auto_continue_failed", "why": "typing"})
+            return False
+        if focus._run(base + ["send-keys", "-t", pane, "Enter"]).returncode != 0:
+            store.append_event({**event, "event": "auto_continue_failed", "why": "enter"})
+            return False
+        store.append_event({**event, "event": "auto_continue", "limit_text": bool(_LIMIT_TEXT.search(screen))})
         return True
     except Exception:
         store.log_error("auto continue")

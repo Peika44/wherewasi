@@ -127,6 +127,7 @@ def handle_claude(payload: dict):
         info = limits.detect(payload)
         if not info:
             return None  # not a usage limit, or no reset time to wait for
+        info["episode"] = limits.episode_id("claude", info)
         store.update_session(key, {**base, "status": "limited", "status_since": now, "waiting_reason": "",
                                    "limit": info})
         limits.start(key, "claude", info)
@@ -143,7 +144,7 @@ def handle_claude(payload: dict):
         message = payload.get("message") or ""
         current = store.get_session(key) or {}
         is_idle_nag = ntype in _IDLE_NOTICE or "waiting for your input" in message.lower()
-        if is_idle_nag and current.get("status") in ("idle", "needs_you"):
+        if is_idle_nag and current.get("status") in ("idle", "needs_you", "limited"):
             return  # already told the user at Stop
         sess = store.update_session(
             key, {**base, "status": "needs_you", "status_since": now, "waiting_reason": trunc(message, 200)}
@@ -290,4 +291,8 @@ def run_hook(agent: str, argv) -> int:
                 chain(argv)
     except Exception:
         store.log_error(f"hook {agent}")
+    try:
+        limits.catch_up()  # after a restart the agents' hooks are often the first wwi to run; it only spawns
+    except Exception:
+        store.log_error("catch up")
     return 0
