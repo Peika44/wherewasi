@@ -142,27 +142,44 @@ def next_line(st: str, sess: dict) -> str:
     return card.get("done") or user_text(sess, "last_user")
 
 
-def project_labels(rows) -> dict:
-    """key -> what the PROJECT column says. A project listed more than once gets a tag so you can tell its
-    sessions apart: the branch when they aren't all on one, else the start of the goal."""
+PROJECT_MAX = 25  # display columns for "project tag" in `wwi ls`
+TAG_MAX = 14
+
+
+def project_tags(rows) -> dict:
+    """key -> a tag that tells apart the sessions of a project listed more than once: the branch when they
+    aren't all on one, else the start of the goal. "" for a project listed once."""
     by_project = {}
     for _, s in rows:
         by_project.setdefault(s.get("project") or "?", []).append(s)
-    labels = {}
-    for project, sessions in by_project.items():
-        if len(sessions) == 1:
-            labels[sessions[0]["key"]] = project
-            continue
-        by_branch = len({s.get("branch") or "" for s in sessions}) > 1
+    tags = {}
+    for sessions in by_project.values():
+        by_branch = len(sessions) > 1 and len({s.get("branch") or "" for s in sessions}) > 1
         for s in sessions:
-            tag = (by_branch and s.get("branch")) or (wrap(user_text(s, "goal"), 12, max_lines=1) or [""])[0]
-            labels[s["key"]] = f"{project} {tag}" if tag else project
-    return labels
+            tag = ""
+            if len(sessions) > 1:
+                tag = (by_branch and s.get("branch")) or user_text(s, "goal")
+            tags[s["key"]] = (wrap(tag, TAG_MAX, max_lines=1) or [""])[0]
+    return tags
+
+
+def join_tag(project: str, tag: str, width: int) -> str:
+    """project and tag in at most width columns: the project name gives way, never the tag."""
+    if not tag:
+        return fit(project, width).rstrip()
+    room = max(4, width - display_width(tag) - 1)
+    return f"{fit(project, room).rstrip()} {tag}"
+
+
+def project_labels(rows) -> dict:
+    """key -> what the PROJECT column says."""
+    tags = project_tags(rows)
+    return {s["key"]: join_tag(s.get("project") or "?", tags[s["key"]], PROJECT_MAX) for _, s in rows}
 
 
 def project_width(rows, labels=None) -> int:
     labels = labels or project_labels(rows)
-    return min(26, max([display_width(labels.get(s["key"], "")) for _, s in rows] + [7]) + 1)
+    return max([display_width(labels.get(s["key"], "")) for _, s in rows] + [7]) + 1
 
 
 def ls_header(proj_w: int) -> str:
@@ -251,14 +268,17 @@ def cmd_show(args) -> int:
         return 1
     v = card_view(st, sess)
     L = v["labels"]
-    title = _color(f"{v['project']} · {v['agent']} · {status_label(st)} ({v['ago']})", COLOR.get(st, "1"))
+    width = max(40, min(shutil.get_terminal_size((100, 20)).columns, 110))
+    title = fit(f"{v['project']} · {v['agent']} · {status_label(st)} ({v['ago']})", width).rstrip()
+    title = _color(title, COLOR.get(st, "1"))
     if focus.links_enabled() and sess.get("term"):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
-    print(_dim(v["cwd"]))
+    home = os.path.expanduser("~")
+    cwd = "~" + v["cwd"][len(home):] if v["cwd"].startswith(home + "/") else v["cwd"]
+    print(_dim(fit(cwd, width).rstrip()))
     print()
     pad = 10 if v["zh"] else 13
-    width = max(40, min(shutil.get_terminal_size((100, 20)).columns, 110))
 
     def row(label, value, max_lines=0, after=""):
         """label, then the value wrapped under itself (never back to column 0)."""
@@ -279,9 +299,9 @@ def cmd_show(args) -> int:
     if v["ideas"]:
         print()
         print(f"💡 {L['ideas']}")
-        print_ideas(v["ideas"], show_project=False)
+        print_ideas(v["ideas"], show_project=False, width=width)
     print()
-    print(_dim(f"card: {v['source']} · session {v['key']}"))
+    print(_dim(fit(f"card: {v['source']} · session {v['key']}", width).rstrip()))
     return 0
 
 
@@ -388,14 +408,15 @@ def cmd_idea(args) -> int:
     return 0
 
 
-def print_ideas(ideas, show_project=True) -> None:
+def print_ideas(ideas, show_project=True, width=0) -> None:
+    """width: cut each line to it (0: as long as it is)."""
+    cut = (lambda s: fit(s, width).rstrip()) if width else (lambda s: s)
     for i in ideas:
         proj = fit(i.get("project", ""), 15) if show_project else ""
         mark = "✓ " if i.get("done_at") else ""
-        line = f"{i['id']:>3}  {proj}{ago(i.get('created')):>4}  {mark}{i['text']}"
-        print(line)
+        print(cut(f"{i['id']:>3}  {proj}{ago(i.get('created')):>4}  {mark}{i['text']}"))
         if i.get("context"):
-            print(_dim(" " * (11 + (15 if show_project else 0)) + f"while: {i['context']}"))
+            print(_dim(cut(" " * (11 + (15 if show_project else 0)) + f"while: {i['context']}")))
 
 
 def cmd_ideas(args) -> int:

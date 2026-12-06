@@ -272,7 +272,9 @@ class Cli(Base):
         self.assertEqual(i18n.status("needs_you"), "NEEDS YOU")
         with mock.patch.dict(os.environ, {"WWI_LANG": "auto", "LC_ALL": "", "LC_MESSAGES": "", "LANG": "zh_CN.UTF-8"}):
             self.assertEqual(i18n.status("needs_you"), "在等你")
-            self.assertEqual(i18n.phrase("idle"), "轮到你了")
+            self.assertEqual(i18n.phrase("idle"), "轮到你")
+            store.save_config({"lang": 123})
+            self.assertEqual(i18n.status("idle"), "轮到你")  # a value that isn't a string: auto
             store.save_config({"lang": "en"})
             os.environ.pop("WWI_LANG")
             self.assertEqual(i18n.status("working"), "RUNNING")  # the config file wins over the locale
@@ -288,16 +290,23 @@ class Cli(Base):
         self.assertEqual(text.wrap("", 10), [])
 
     def test_show_wraps_under_the_label(self):
-        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "w1", "cwd": "/p/oura",
+        cwd = "/p/" + "very-long-folder-name/" * 4 + "oura"
+        store.add_idea("周报里加一个咖啡因截止时间的提醒，按每天最后一杯的时间画在睡眠曲线旁边", "oura",
+                       context="睡眠和静息心率的周报" * 4)
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "w1" * 18, "cwd": cwd,
                                                "input-messages": ["加睡眠目标、每周总结和肠胃记录" * 6],
                                                "last-assistant-message": "done"})])
         with mock.patch.object(cli.shutil, "get_terminal_size", return_value=os.terminal_size((50, 20))), \
                 redirect_stdout(io.StringIO()) as out:
             cli.main(["show", "1"])
-        goal = [l for l in out.getvalue().splitlines()[3:] if l.strip()][:3]
+        lines = out.getvalue().splitlines()
+        goal = [l for l in lines[3:] if l.strip()][:3]
         self.assertTrue(goal[0].startswith("目标"))
         self.assertTrue(goal[1].startswith(" " * 10) and goal[1].strip())
-        self.assertTrue(all(text.display_width(l) <= 50 for l in out.getvalue().splitlines()[2:]))
+        self.assertIn("咖啡因", out.getvalue())  # the idea is there,
+        self.assertTrue(lines[-1].startswith("card:"))  # and the footer,
+        too_wide = [l for l in lines if text.display_width(l) > 50]  # and every line fits, title and path too
+        self.assertEqual(too_wide, [])
 
     def test_fit_handles_wide_chars(self):
         self.assertEqual(text.display_width(text.fit("睡眠目标睡眠目标", 9)), 9)
@@ -909,6 +918,11 @@ class SameProject(Base):
         (root / "wt" / ".git").write_text(f"gitdir: {wt_git}\n")  # a worktree's .git is a file
         self.assertEqual(hooks.git_branch(str(root / "wt")), "fix/y")
         self.assertEqual(hooks.git_branch(fake_repo(root / "detached", head="3f2a9c0d\n")), "")
+        self.assertEqual(hooks.git_branch(fake_repo(root / "evil", head="ref: refs/heads/a\x1b[31mb\n")), "")
+        fifo_repo = root / "fifo"
+        (fifo_repo / ".git").mkdir(parents=True)
+        os.mkfifo(fifo_repo / ".git" / "HEAD")  # opening it to read would block for ever
+        self.assertEqual(hooks.git_branch(str(fifo_repo)), "")
         (root / "plain").mkdir()
         self.assertEqual(hooks.git_branch(str(root / "plain")), "")
         self.assertEqual(hooks.git_branch(str(root / "missing")), "")
@@ -947,7 +961,24 @@ class SameProject(Base):
         root = Path(self.tmp.name)
         codex_turn("c1", fake_repo(root / "a" / "app", "main"), "done.", prompt="修登录页")
         codex_turn("c2", fake_repo(root / "b" / "app", "main"), "done.", prompt="加支付功能和退款流程的所有页面")
-        self.assertEqual(self.ls_projects(), {"app 修登录页", "app 加支付功能…"})
+        self.assertEqual(self.ls_projects(), {"app 修登录页", "app 加支付功能和…"})
+
+    def test_a_long_project_name_gives_way_to_the_tag(self):
+        root = Path(self.tmp.name)
+        name = "project-with-a-very-long-name"
+        codex_turn("c1", fake_repo(root / "a" / name, "foo"), "done.")
+        codex_turn("c2", fake_repo(root / "b" / name, "bar"), "done.")
+        projects = self.ls_projects()
+        self.assertEqual({p.split()[-1] for p in projects}, {"foo", "bar"})
+        self.assertTrue(all(text.display_width(p) <= cli.PROJECT_MAX for p in projects))
+
+    def test_notifications_use_the_status_words(self):
+        for lang in ("en", "zh"):
+            with mock.patch.dict(os.environ, {"WWI_LANG": lang}):
+                for st in ("needs_you", "idle"):
+                    self.assertEqual(i18n.phrase(st), i18n.status(st).lower())
+                    title, _ = notify.push_message({"project": "oura", "agent": "codex", "status": st})
+                    self.assertEqual(title, "wherewasi")
 
     def test_a_project_listed_once_has_no_tag(self):
         codex_turn("c1", fake_repo(Path(self.tmp.name) / "app", "main"), "done.")
@@ -995,6 +1026,20 @@ class TextualPanel(Base):
             self.assertIn("web feat/pay", row.render().plain)
 
         self.run_app(body)
+
+    def test_a_long_project_name_gives_way_to_the_tag_in_the_panel(self):
+        root = Path(self.tmp.name)
+        name = "project-with-a-really-very-long-name-indeed"
+        codex_turn("w1", fake_repo(root / "a" / name, "main"), "done.")
+        codex_turn("w2", fake_repo(root / "b" / name, "feat/pay"), "done.")
+
+        async def body(a, scr, pilot):
+            row = next(r for r in scr.query(self.app_mod.SessionRow) if r.key == "codex:w2")
+            first = row.render().plain.splitlines()[0]
+            self.assertIn("feat/pay", first)
+            self.assertIn("codex", first)
+
+        self.run_app(body, size=(70, 30))
 
     def test_select_with_keys_and_mouse(self):
         RowW = self.app_mod.SessionRow

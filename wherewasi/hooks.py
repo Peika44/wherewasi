@@ -8,6 +8,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -31,17 +33,29 @@ def git_branch(cwd: str) -> str:
         for folder in (d, *d.parents):
             git = folder / ".git"
             if git.is_file():  # a worktree or submodule: "gitdir: <path>"
-                line = git.read_text("utf-8").strip()
+                line = _small_file(git)
                 if not line.startswith("gitdir:"):
                     return ""
                 git = (folder / line[len("gitdir:"):].strip()).resolve()
             if git.is_dir():
-                head = (git / "HEAD").read_text("utf-8").strip()
+                head = _small_file(git / "HEAD")
                 prefix = "ref: refs/heads/"
-                return head[len(prefix):] if head.startswith(prefix) else ""
+                branch = head[len(prefix):] if head.startswith(prefix) else ""
+                return branch if _BRANCH.fullmatch(branch) else ""
     except Exception:
         pass
     return ""
+
+
+_BRANCH = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]{1,200}")  # what git allows, roughly; no control characters
+
+
+def _small_file(p: Path, limit: int = 4096) -> str:
+    """A regular file's text, at most limit bytes: a FIFO or a huge file must not hold up a hook."""
+    if not stat.S_ISREG(os.stat(p).st_mode):
+        return ""
+    with open(p, "rb") as f:
+        return f.read(limit).decode("utf-8", "replace").strip()
 
 
 def _sync() -> bool:

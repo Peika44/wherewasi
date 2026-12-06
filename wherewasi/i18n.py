@@ -1,7 +1,7 @@
 """The words wherewasi shows: one name per status everywhere (ls, show, watch, notifications), and the panel's text.
 
-The language is the config key `lang` (or WWI_LANG): en, zh, or auto (the default), which follows LC_ALL /
-LC_MESSAGES / LANG. Only wherewasi's own words follow it: a card is written, and labelled, in the language
+The language is the config key `lang` (or WWI_LANG): en, zh, or auto (the default), which follows the locale:
+the first of LC_ALL, LC_MESSAGES and LANG that is set. Only wherewasi's own words follow it: a card is written, and labelled, in the language
 you use with the agent.
 """
 from __future__ import annotations
@@ -15,11 +15,6 @@ STATUS = {
     "zh": {"needs_you": "在等你", "idle": "轮到你", "working": "在跑", "ended": "已结束"},
 }
 
-# In a sentence: "oura · codex needs you".
-STATUS_PHRASE = {
-    "en": {"needs_you": "needs you", "idle": "your turn"},
-    "zh": {"needs_you": "在等你", "idle": "轮到你了"},
-}
 
 UI = {
     "en": {
@@ -50,7 +45,8 @@ UI = {
 
 
 def lang() -> str:
-    want = (store.load_config().get("lang") or "auto").lower()
+    want = store.load_config().get("lang")
+    want = want.strip().lower() if isinstance(want, str) else "auto"  # anything else: as if unset
     if want in UI:
         return want
     for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
@@ -65,8 +61,9 @@ def status(st: str) -> str:
 
 
 def phrase(st: str) -> str:
-    table = STATUS_PHRASE[lang()]
-    return table.get(st, table["idle"])
+    """The status inside a sentence ("oura · codex needs you"): the same words as status(), in lower case."""
+    word = STATUS[lang()].get(st) or STATUS[lang()]["idle"]
+    return word.lower()
 
 
 def t(key: str, **kw) -> str:

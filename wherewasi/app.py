@@ -13,6 +13,7 @@ import os
 import subprocess
 from typing import Optional
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -25,6 +26,7 @@ from textual.widgets import Input, Rule, Static
 
 from . import cli, focus
 from .i18n import t
+from .text import fit
 from .tui import save_idea
 
 # Colour only says status; everything else is a grey. Fixed dark, whatever the terminal's theme.
@@ -80,11 +82,15 @@ class SessionRow(Widget):
         color = STATUS_COLOR.get(self.st, GREY)
         bar = Text("  ", style=f"on {color}") if mine else Text("  ")
         meta = f"{self.sess.get('agent', '?')} · {cli.ago(self.sess.get('status_since'))}"
-        first = Text.assemble(bar, " ", ("● ", color),
-                              (one_line(self.sess.get("project")) or "?", f"bold {BRIGHT if mine else TEXT}"),
+        width = max(1, self.size.width)
+        # the project name gives way first, so the tag that tells sessions apart stays readable
+        room = width - 5 - 2 - cell_len(meta) - (cell_len(self.tag) + 1 if self.tag else 0)
+        project = one_line(self.sess.get("project")) or "?"
+        if self.tag and cell_len(project) > room:
+            project = fit(project, max(4, room)).rstrip()
+        first = Text.assemble(bar, " ", ("● ", color), (project, f"bold {BRIGHT if mine else TEXT}"),
                               (f" {self.tag}" if self.tag else "", TEXT), "  ", (meta, GREY))
         second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
-        width = max(1, self.size.width)
         for line in (first, second):
             line.truncate(width, overflow="ellipsis")
         return Text("\n").join([first, second])
@@ -171,8 +177,7 @@ class InboxScreen(Screen):
     async def draw_list(self) -> None:
         box = self.query_one("#list", VerticalScroll)
         shape = (self.show_all, [(st, s["key"]) for st, s in self.rows])
-        labels = cli.project_labels(self.rows)  # "project tag": the row shows the project bold, then the tag
-        tags = {s["key"]: labels[s["key"]][len(s.get("project") or "?"):].strip() for _, s in self.rows}
+        tags = cli.project_tags(self.rows)
         if shape == self._list_shape:  # same sessions in the same places: update in place, no flicker
             for row, (st, sess) in zip(box.query(SessionRow), self.rows):
                 row.update(st, sess, tags[sess["key"]])
