@@ -8,11 +8,11 @@ import sys
 import time
 
 from . import __version__, focus, hooks, install, store
-from .text import display_width, fit, has_cjk, trunc
+from .text import display_width, fit, has_cjk, strip_wrappers, trunc
 
-ORDER = {"needs_you": 0, "idle": 1, "working": 2}
-LABEL = {"needs_you": "WAITING", "idle": "YOUR TURN", "working": "RUNNING"}
-COLOR = {"needs_you": "31", "idle": "33", "working": "32"}
+ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
+LABEL = {"needs_you": "WAITING", "idle": "YOUR TURN", "working": "RUNNING", "ended": "ENDED"}
+COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2"}
 
 
 def _color(s: str, code: str) -> str:
@@ -42,6 +42,8 @@ def live_status(sess: dict) -> str:
     """Hooks can't see every resume (e.g. you approved a permission or typed into Codex).
     If the agent's log moved after it stopped, it is running again."""
     status = sess.get("status", "idle")
+    if status == "ended":
+        return status
     since = sess.get("status_since") or 0
     watch = None
     if sess.get("agent") == "codex":
@@ -61,6 +63,8 @@ def inbox(show_all: bool = False):
     rows = []
     for sess in store.load_sessions().values():
         st = live_status(sess)
+        if not show_all and st == "ended":
+            continue
         if not show_all and st == "idle" and time.time() - sess.get("updated", 0) > 86400:
             continue
         rows.append((st, sess))
@@ -68,21 +72,26 @@ def inbox(show_all: bool = False):
     return rows
 
 
+def user_text(sess: dict, field: str) -> str:
+    """last_user or goal without the agents' wrapper tags (sessions saved before they were stripped have them)."""
+    return strip_wrappers(sess.get(field) or "")
+
+
 def next_line(st: str, sess: dict) -> str:
     card = sess.get("card") or {}
     if st == "working":
-        return "… " + (sess.get("last_user") or card.get("goal") or "")
+        return "… " + (user_text(sess, "last_user") or card.get("goal") or "")
     if card.get("decide"):
         return card["decide"]
     if sess.get("waiting_reason"):
         return sess["waiting_reason"]
     if sess.get("note"):
         return "✎ " + sess["note"]
-    return card.get("done") or sess.get("last_user") or ""
+    return card.get("done") or user_text(sess, "last_user")
 
 
 def project_width(rows) -> int:
-    return min(18, max((display_width(s.get("project", "")) for _, s in rows), default=7) + 1)
+    return min(18, max([display_width(s.get("project", "")) for _, s in rows] + [7]) + 1)
 
 
 def ls_header(proj_w: int) -> str:
@@ -162,9 +171,10 @@ def cmd_show(args) -> int:
         if value:
             print(f"{fit(label, pad)}{value}")
 
-    row(L["goal"], card.get("goal") or sess.get("goal"))
-    last = sess.get("last_user") or ""
-    row(L["asked"], last if last not in (card.get("goal"), sess.get("goal")) else "")
+    goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
+    row(L["goal"], goal)
+    last = user_text(sess, "last_user")
+    row(L["asked"], last if last not in (goal, user_text(sess, "goal")) else "")
     row(L["done"], card.get("done"))
     row(L["blocked"], card.get("blocked") or sess.get("waiting_reason"))
     row(L["decide"], card.get("decide"))

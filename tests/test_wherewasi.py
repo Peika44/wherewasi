@@ -166,6 +166,8 @@ class Install(Base):
         data = json.loads(p.read_text())
         self.assertEqual(len(data["hooks"]["Stop"]), 2)
         self.assertIn("Notification", data["hooks"])
+        self.assertIn("SessionStart", data["hooks"])
+        self.assertIn("SessionEnd", data["hooks"])
         install.uninstall_claude()
         self.assertEqual(json.loads(p.read_text()),
                          {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "afplay x"}]}]}})
@@ -347,6 +349,116 @@ class Panel(Base):
         idea = tui.save_idea("  周总结加咖啡因  ", sess)
         self.assertEqual((idea["project"], idea["text"], idea["session"]), ("oura", "周总结加咖啡因", "codex:aa"))
         self.assertIsNone(tui.save_idea("   ", sess))
+
+
+def ls_output(*args):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        cli.main(["ls", *args])
+    return buf.getvalue()
+
+
+class SessionEnd(Base):
+    def prompt(self, sid, cwd, term, text="做点事"):
+        with mock.patch.object(hooks, "_term", return_value=term):
+            run_claude_hook({"session_id": sid, "cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": text})
+            run_claude_hook({"session_id": sid, "cwd": cwd, "hook_event_name": "Stop"})
+
+    def test_session_end_hides_it_until_all(self):
+        self.prompt("s1", "/p/oura", {"tty": "/dev/ttys001"})
+        self.assertIn("oura", ls_output())
+        rc, out = run_claude_hook({"session_id": "s1", "cwd": "/p/oura", "hook_event_name": "SessionEnd",
+                                   "reason": "prompt_input_exit"})
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual(store.get_session("claude:s1")["status"], "ended")
+        self.assertNotIn("oura", ls_output())
+        self.assertIn("ENDED", ls_output("-a"))
+        self.assertEqual([s["key"] for _, s in cli.inbox(True)], ["claude:s1"])
+        self.assertEqual(cli.inbox(False), [])
+        hooks.work("claude:s1", 1, False, delay=0)  # a card worker that finishes late does not revive it
+        self.assertEqual(store.get_session("claude:s1")["status"], "ended")
+        self.prompt("s1", "/p/oura", {"tty": "/dev/ttys001"}, "接着做")  # resumed: back in the inbox
+        self.assertNotEqual(store.get_session("claude:s1")["status"], "ended")
+
+    def test_session_end_for_an_unknown_session_adds_nothing(self):
+        run_claude_hook({"session_id": "zz", "cwd": "/p", "hook_event_name": "SessionEnd"})
+        self.assertIsNone(store.get_session("claude:zz"))
+
+    def test_clear_ends_the_earlier_session_in_the_same_terminal(self):
+        here = {"tty": "/dev/ttys001", "tmux_socket": "/tmp/tmux", "tmux_pane": "%1"}
+        self.prompt("old", "/p/oura", here)
+        self.prompt("other_pane", "/p/oura", {**here, "tmux_pane": "%2", "tty": "/dev/ttys002"})
+        self.prompt("other_dir", "/p/web", here)
+        self.prompt("codex_like", "/p/oura", {"tty": "/dev/ttys009"})
+        with mock.patch.object(hooks, "_term", return_value=here):
+            rc, out = run_claude_hook({"session_id": "new", "cwd": "/p/oura", "hook_event_name": "SessionStart",
+                                       "source": "clear"})
+        self.assertEqual((rc, out), (0, ""))  # SessionStart stdout would go into the context
+        status = {k: s["status"] for k, s in store.load_sessions().items()}
+        self.assertEqual(status["claude:old"], "ended")
+        self.assertNotEqual(status["claude:other_pane"], "ended")
+        self.assertNotEqual(status["claude:other_dir"], "ended")
+        self.assertNotEqual(status["claude:codex_like"], "ended")
+        self.assertNotIn("claude:new", status)  # it appears with its first prompt
+
+    def test_startup_does_not_end_anything(self):
+        self.prompt("old", "/p/oura", {"tty": "/dev/ttys001"})
+        with mock.patch.object(hooks, "_term", return_value={"tty": "/dev/ttys001"}):
+            run_claude_hook({"session_id": "new", "cwd": "/p/oura", "hook_event_name": "SessionStart",
+                             "source": "startup"})
+        self.assertNotEqual(store.get_session("claude:old")["status"], "ended")
+
+    def test_same_terminal(self):
+        self.assertTrue(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/a", "program": "x"}))
+        self.assertFalse(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/b"}))
+        self.assertFalse(hooks.same_terminal({"iterm": "u1", "tty": "/dev/a"}, {"iterm": "u2", "tty": "/dev/a"}))
+        self.assertFalse(hooks.same_terminal({}, {"tty": "/dev/a"}))
+
+
+PASTE = "<pasted_content id=\"b87c\">\n" + "改 wwi watch 的界面。" * 30 + "\n</pasted_content id=\"b87c\">"
+
+
+class Wrappers(Base):
+    def test_strip_wrappers(self):
+        sw = text.strip_wrappers
+        self.assertEqual(sw("看看这个 <pasted_content id=\"x\">短的</pasted_content>"), "看看这个 短的")
+        self.assertEqual(sw("<environment_context>cwd</environment_context>\n修 bug"), "修 bug")
+        self.assertEqual(sw("修 <system-reminder>noise</system-reminder>bug"), "修 bug")
+        self.assertEqual(sw("a <b>bold</b> word"), "a <b>bold</b> word")  # ordinary markup stays
+        long = sw(PASTE)
+        self.assertTrue(long.startswith("[pasted] 改 wwi watch 的界面。"))
+        self.assertNotIn("pasted_content", long)
+        cut = text.trunc("<pasted_content id=\"x\">" + "很长" * 200, 300)  # truncation ate the closing tag
+        self.assertNotIn("pasted_content", sw(cut))
+        self.assertIs(text.strip_codex_context, sw)
+
+    def test_claude_prompt_and_transcript(self):
+        tp = os.path.join(self.tmp.name, "t.jsonl")
+        write_transcript(tp, [user(PASTE), assistant({"type": "text", "text": "好的，开始改。"})])
+        base = {"session_id": "p1", "cwd": "/p/wwi", "transcript_path": tp}
+        run_claude_hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": PASTE})
+        sess = store.get_session("claude:p1")
+        for field in ("goal", "last_user"):
+            self.assertTrue(sess[field].startswith("[pasted] 改 wwi watch"), sess[field])
+        first, recent = text.read_claude_transcript(tp)
+        self.assertTrue(first.startswith("[pasted] ") and "<" not in first)
+        self.assertTrue(recent[0]["text"].startswith("[pasted] "))
+        self.assertIn("[pasted] 改 wwi watch", ls_output())
+        self.assertNotIn("pasted_content", ls_output())
+
+    def test_codex_input(self):
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "cx", "cwd": "/p/wwi",
+                                               "input-messages": [PASTE], "last-assistant-message": "ok"})])
+        sess = store.get_session("codex:cx")
+        self.assertTrue(sess["last_user"].startswith("[pasted] "))
+        self.assertEqual(sess["recent"][0]["text"][:9], "[pasted] ")
+
+    def test_old_sessions_are_cleaned_for_display(self):
+        store.update_session("claude:old", {"agent": "claude", "project": "wwi", "status": "working",
+                                            "status_since": time.time(), "last_user": text.trunc(PASTE, 300)})
+        out = ls_output()
+        self.assertIn("[pasted]", out)
+        self.assertNotIn("pasted_content", out)
 
 
 class FakeCurses:

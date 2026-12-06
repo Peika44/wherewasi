@@ -98,6 +98,8 @@ wwi install          # adds hooks to ~/.claude/settings.json and ~/.codex/config
 ```
 
 Restart any agents that are already running so they load the hooks. To remove the hooks, run `wwi uninstall`.
+If you installed an earlier version, run `wwi install` again: it adds the SessionStart and SessionEnd hooks that
+take finished sessions out of the inbox (`wwi ls -a` or `a` in `wwi watch` still shows them).
 
 If Codex already has a `notify` command, wherewasi keeps it and runs it after its own.
 
@@ -137,7 +139,8 @@ terminal.
 ## How it works
 
 ```
-Claude Code ─ UserPromptSubmit / Stop / Notification hooks ─┐
+Claude Code ─ UserPromptSubmit / Stop / Notification /
+              SessionStart / SessionEnd hooks ──────────────┐
 Codex ─────── notify (agent-turn-complete) ─────────────────┤
                                                             ▼
                                       ~/.wherewasi/sessions.json

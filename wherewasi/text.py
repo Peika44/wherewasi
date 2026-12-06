@@ -28,10 +28,38 @@ def strip_md(s: str) -> str:
     return re.sub(r"[*_`#>]+", "", s).strip()
 
 
-def strip_codex_context(s: str) -> str:
-    """Codex puts environment context blocks like <environment_context>…</…> into input messages."""
-    s = re.sub(r"<([a-zA-Z_]+)>.*?</\1>", "", s or "", flags=re.S)
+# Tags the agents wrap around text. Those in _UNWRAP hold what the user wrote or pasted: keep the body.
+# Any other <snake_case> or <kebab-case> block is context the agent added (Codex's <environment_context>,
+# Claude Code's <system-reminder>, ...): drop it with its body.
+_UNWRAP = ("pasted_content", "pasted-content", "pasted_text", "user_query", "user_message")
+_WRAPPER = r"[a-zA-Z]+(?:[_-][a-zA-Z0-9]+)+"
+_BLOCK = re.compile(rf"<({_WRAPPER})(?:\s[^<>]*)?>(.*?)</\1(?:\s[^<>]*)?>", re.S)  # Claude Code puts the id on both tags
+_LONE_OPEN = re.compile(rf"<(?:{'|'.join(_UNWRAP)})(?:\s[^<>]*)?>\s*")
+_LONE_CLOSE = re.compile(rf"\s*</(?:{'|'.join(_UNWRAP)})(?:\s[^<>]*)?>")
+PASTE_MARK = "[pasted] "
+LONG_PASTE = 200
+
+
+def strip_wrappers(s: str) -> str:
+    """Take the agents' wrapper tags out of a user message, keeping what the user actually wrote or pasted.
+
+    A long paste is marked "[pasted] " so a truncated line still says where it came from."""
+
+    def repl(m):
+        name, body = m.group(1), m.group(2).strip()
+        if name not in _UNWRAP:
+            return ""
+        body = strip_wrappers(body)
+        return PASTE_MARK + body if len(body) > LONG_PASTE and not body.startswith(PASTE_MARK) else body
+
+    s = _BLOCK.sub(repl, s or "")
+    # a paste whose closing tag an earlier truncation cut off
+    s = _LONE_OPEN.sub(lambda m: PASTE_MARK if len(s) - m.end() > LONG_PASTE else "", s)
+    s = _LONE_CLOSE.sub("", s)
     return s.strip()
+
+
+strip_codex_context = strip_wrappers  # the old name
 
 
 def _blocks(content):
@@ -77,6 +105,9 @@ def read_claude_transcript(path: str, keep: int = 40):
                 texts = [b.get("text", "") for b in _blocks(msg.get("content")) if b.get("type") == "text"]
                 text = "\n".join(t for t in texts if t).strip()
                 if not text or text.startswith(_SKIP_USER_PREFIXES):
+                    continue
+                text = strip_wrappers(text)
+                if not text:
                     continue
                 if unicodedata.normalize("NFKC", text[:2]) == "++":  # an idea for wherewasi, not for the agent
                     continue

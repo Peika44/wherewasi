@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import focus, notify, store
 from .summarize import summarize
-from .text import cap_recent, heuristic_card, read_claude_transcript, strip_codex_context, trunc
+from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrappers, trunc
 
 
 def project_name(cwd: str) -> str:
@@ -107,15 +107,26 @@ def handle_claude(payload: dict):
             return out
         base["term"] = _term()  # only after the idea check: an idea never touches the session
         store.append_event({"agent": "claude", "event": event, "key": key})
+        prompt = strip_wrappers(prompt)
         store.update_session(
             key,
-            {**base, "status": "working", "status_since": now, "waiting_reason": "", "last_user": trunc(prompt, 300)},
+            {**base, "status": "working", "status_since": now, "waiting_reason": "", "last_user": trunc(prompt, 300),
+             "ended_at": 0},
             defaults={"goal": trunc(prompt, 300)},
             incr_turn=True,
         )
         return None
+    if event == "SessionEnd":
+        store.append_event({"agent": "claude", "event": event, "key": key, "reason": payload.get("reason", "")})
+        if store.get_session(key):  # never create a row just to say it ended
+            store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now})
+        return None
     base["term"] = _term()
     store.append_event({"agent": "claude", "event": event, "key": key})
+    if event == "SessionStart":
+        if payload.get("source") == "clear" and base["term"]:
+            end_cleared(key, cwd, base["term"], now)
+        return None  # the session shows up with its first prompt
     if event == "Stop":
         sess = store.update_session(key, {**base, "status": "idle", "status_since": now, "waiting_reason": ""})
         spawn_worker(key, sess["turn"], do_notify=True)
@@ -130,6 +141,27 @@ def handle_claude(payload: dict):
             key, {**base, "status": "needs_you", "status_since": now, "waiting_reason": trunc(message, 200)}
         )
         notify.for_session(sess)
+
+
+_SAME_TERM = (("tmux_socket", "tmux_pane"), ("wezterm_pane",), ("kitty_window",), ("iterm",), ("tty",))
+
+
+def same_terminal(a, b) -> bool:
+    """Do two captured terminals name the same tab or pane? The most specific id both have decides."""
+    a, b = a or {}, b or {}
+    for keys in _SAME_TERM:
+        if all(a.get(k) for k in keys) and all(b.get(k) for k in keys):
+            return all(a[k] == b[k] for k in keys)
+    return False
+
+
+def end_cleared(key: str, cwd: str, term: dict, now: float) -> None:
+    """/clear starts a new session in the same terminal: the earlier one there is over."""
+    for old in store.load_sessions().values():
+        if (old["key"] != key and old.get("agent") == "claude" and old.get("cwd") == cwd
+                and old.get("status") != "ended" and (old.get("created") or 0) < now
+                and same_terminal(old.get("term"), term)):
+            store.update_session(old["key"], {"status": "ended", "status_since": now, "ended_at": now})
 
 
 # ---------------------------------------------------------------- Codex
@@ -148,7 +180,7 @@ def handle_codex(payload: dict) -> None:
     tid = payload.get("thread-id") or payload.get("thread_id") or "unknown"
     key = f"codex:{tid}"
     cwd = payload.get("cwd") or os.getcwd()
-    inputs = [strip_codex_context(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
+    inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
     user_text = inputs[-1] if inputs else ""
     asst = (payload.get("last-assistant-message") or "").strip()
@@ -191,6 +223,11 @@ def chain(argv) -> None:
 
 # ---------------------------------------------------------------- worker
 
+def _status_after(key: str, status: str):
+    """The card's status, unless the session ended meanwhile (None leaves the status alone)."""
+    return None if (store.get_session(key) or {}).get("status") == "ended" else status
+
+
 def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     """Build the card for one finished turn: heuristic first (fast), then a model card."""
     sess = store.get_session(key)
@@ -206,7 +243,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         defaults["goal"] = trunc(first_user, 300)
 
     card = heuristic_card(goal, recent)
-    status = "needs_you" if card["decide"] else "idle"
+    status = _status_after(key, "needs_you" if card["decide"] else "idle")
     sess = store.update_session(
         key, {"recent": recent, "card": card, "card_source": "heuristic", "status": status},
         defaults=defaults, if_turn=turn,
@@ -223,7 +260,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         return
     if llm_card:
         llm_card["goal"] = llm_card.get("goal") or card["goal"]
-        status = "needs_you" if llm_card.get("decide") else "idle"
+        status = _status_after(key, "needs_you" if llm_card.get("decide") else "idle")
         store.update_session(key, {"card": llm_card, "card_source": source, "status": status}, if_turn=turn)
 
 

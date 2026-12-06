@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 MARK = "wherewasi"
-CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "Notification")
+CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd")
 
 
 def claude_settings_path() -> Path:
