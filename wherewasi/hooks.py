@@ -215,8 +215,9 @@ def codex_originator(rollout: str) -> str:
     try:
         with open(rollout, encoding="utf-8") as f:
             meta = json.loads(f.readline())
-        payload = meta.get("payload") if isinstance(meta.get("payload"), dict) else meta
-        return str(payload.get("originator") or "")
+        if meta.get("type") != "session_meta":
+            return ""
+        return str((meta.get("payload") or {}).get("originator") or "")
     except Exception:
         return ""
 
@@ -234,7 +235,9 @@ def handle_codex(payload: dict) -> None:
     tid = payload.get("thread-id") or payload.get("thread_id") or "unknown"
     key = f"codex:{tid}"
     current = store.get_session(key) or {}
-    rollout = current.get("rollout_path") or find_codex_rollout(tid)
+    rollout = current.get("rollout_path")
+    if not (rollout and os.path.isfile(rollout)):  # moved or deleted since: look again
+        rollout = find_codex_rollout(tid)
     if ignored_codex_thread(rollout):
         if current:
             store.delete_session(key)

@@ -394,6 +394,27 @@ class CodexClients(Base):
         self.assertTrue(told)
         self.assertEqual(store.get_session("codex:t1")["rollout_path"], path)
 
+    def test_a_moved_rollout_is_looked_up_again(self):
+        store.update_session("codex:m1", {"agent": "codex", "project": "oura", "status": "idle",
+                                          "rollout_path": "/gone/rollout-m1.jsonl"})
+        told, _ = self.turn("m1")  # no rollout anywhere now: ignored, not trusted from the cache
+        self.assertFalse(told)
+        self.assertIsNone(store.get_session("codex:m1"))
+        store.update_session("codex:m2", {"agent": "codex", "project": "oura", "status": "idle",
+                                          "rollout_path": "/gone/rollout-m2.jsonl"})
+        path = codex_rollout("m2")
+        self.assertTrue(self.turn("m2")[0])
+        self.assertEqual(store.get_session("codex:m2")["rollout_path"], path)
+
+    def test_other_clients_count(self):
+        codex_rollout("e1", originator="codex_exec")
+        self.assertTrue(self.turn("e1")[0])
+
+    def test_originator_only_from_session_meta(self):
+        line = json.dumps({"type": "event_msg", "payload": {"originator": "Codex Desktop"}})
+        codex_rollout("s1", first_line=line)
+        self.assertTrue(self.turn("s1")[0])
+
     def test_unreadable_rollout_is_not_ignored(self):
         codex_rollout("u1", first_line="{not json")
         told, _ = self.turn("u1")
@@ -423,6 +444,28 @@ class Headline(Base):
         self.assertEqual(notify.headline(sess)[1], "app feat-x")
         store.update_session("codex:b", {"status": "ended"})
         self.assertEqual(notify.headline(sess)[1], "app")
+
+    def test_a_long_project_name_keeps_its_tag(self):
+        long = "p" * 85
+        store.update_session("codex:b", {"key": "codex:b", "agent": "codex", "project": long, "status": "idle",
+                                         "branch": "main"})
+        sess = {"key": "codex:a", "agent": "codex", "project": long, "status": "needs_you", "branch": "feat-x"}
+        sub = notify.headline(sess)[1]
+        self.assertTrue(sub.endswith(" feat-x"), sub)
+        self.assertLessEqual(text.display_width(sub), notify.SUBTITLE_MAX)
+        with mock.patch.object(notify.sys, "platform", "darwin"), \
+                mock.patch.object(notify, "_terminal_notifier", return_value="/usr/local/bin/terminal-notifier"), \
+                mock.patch.object(notify.subprocess, "Popen") as popen:
+            notify.send("Codex 在等你", "body", "codex:a", sub)
+        cmd = popen.call_args[0][0]
+        self.assertTrue(cmd[cmd.index("-subtitle") + 1].endswith(" feat-x"))
+
+    def test_notify_send_ends_options(self):
+        with mock.patch.object(notify.sys, "platform", "linux"), \
+                mock.patch.object(notify.shutil, "which", return_value="/usr/bin/notify-send"), \
+                mock.patch.object(notify.subprocess, "Popen") as popen:
+            notify.send("Codex · your turn", "--help", "", "app")
+        self.assertEqual(popen.call_args[0][0], ["notify-send", "--", "Codex · your turn · app", "--help"])
 
     def test_desktop_notification_uses_it(self):
         sess = {"key": "codex:a", "agent": "codex", "project": "oura", "status": "needs_you",

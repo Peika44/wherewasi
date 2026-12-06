@@ -42,7 +42,7 @@ def click_action(key: str) -> list:
 
 def send(title: str, body: str, key: str = "", subtitle: str = "") -> None:
     try:
-        title, body, subtitle = trunc(title, 80), trunc(body, 180), trunc(subtitle, 80)
+        title, body, subtitle = trunc(title, 80), trunc(body, 180), trunc(subtitle, SUBTITLE_MAX + 20)
         tn = _terminal_notifier() if sys.platform == "darwin" else None
         if tn:
             # a leading - or [ is read as an option by terminal-notifier
@@ -57,7 +57,7 @@ def send(title: str, body: str, key: str = "", subtitle: str = "") -> None:
             script = f'display notification "{_esc(body)}" with title "{_esc(title)}"{extra} sound name "Glass"'
             cmd = ["osascript", "-e", script]
         elif shutil.which("notify-send"):
-            cmd = ["notify-send", f"{title} · {subtitle}" if subtitle else title, body]
+            cmd = ["notify-send", "--", f"{title} · {subtitle}" if subtitle else title, body]
         else:
             return
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -66,6 +66,7 @@ def send(title: str, body: str, key: str = "", subtitle: str = "") -> None:
 
 
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
+SUBTITLE_MAX = 60  # display columns; a long project name gives way, never its tag
 
 
 def headline(sess: dict):
@@ -91,11 +92,10 @@ def project_label(sess: dict) -> str:
                 if s.get("project") == sess.get("project") and s.get("status") != "ended"
                 and s.get("key") != sess.get("key")]
         rows.append(("", sess))
-        tag = cli.project_tags(rows).get(sess.get("key"), "")
-        return f"{project} {tag}" if tag else project
+        return cli.join_tag(project, cli.project_tags(rows).get(sess.get("key"), ""), SUBTITLE_MAX)
     except Exception:
         store.log_error("notify label")
-        return project
+        return trunc(project, SUBTITLE_MAX)
 
 
 def for_session(sess: dict, in_hook: bool = False) -> None:
