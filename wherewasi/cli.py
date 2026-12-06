@@ -214,9 +214,25 @@ def cmd_go(args) -> int:
     if not sess:
         print("No such session. `wwi ls` lists them.")
         return 1
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        argv = focus.attach_argv(sess)  # outside tmux, e.g. over SSH: become the tmux client
+        if argv:
+            sys.stdout.flush()
+            os.execvp(argv[0], argv)
     ok, where = focus.focus(sess)
     print(f"{'→' if ok else '!'} {sess.get('project')} · {sess.get('agent')}: {where}")
     return 0 if ok else 1
+
+
+def cmd_new(args) -> int:
+    ok, msg = focus.new_agent_window(args.dir, args.agent)
+    if not ok:
+        print(f"! {msg}")
+        return 1
+    print(f"→ {msg}")
+    if not os.environ.get("TMUX"):
+        print(_dim(f"`tmux attach -t {focus.AGENTS_SESSION}` to watch it; `wwi go N` jumps there later."))
+    return 0
 
 
 def open_url(url: str) -> int:
@@ -481,6 +497,11 @@ def main(argv=None) -> int:
     s = sub.add_parser("go", help="jump to the terminal tab or pane the agent runs in")
     s.add_argument("target", nargs="?", help="number from `wwi ls`, session id prefix or project name")
     s.set_defaults(func=cmd_go)
+
+    s = sub.add_parser("new", help="start an agent in a new window of the 'agents' tmux session")
+    s.add_argument("dir", help="the project folder")
+    s.add_argument("agent", nargs="?", default="claude", choices=["claude", "codex"])
+    s.set_defaults(func=cmd_new)
 
     s = sub.add_parser("note", help="leave yourself a note on the session in this folder")
     s.add_argument("--to", help="number from `wwi ls`, session id prefix or project name")

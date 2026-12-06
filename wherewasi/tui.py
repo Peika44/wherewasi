@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import sys
 from contextlib import redirect_stdout
 
@@ -218,6 +219,14 @@ class Panel:
 
     def jump(self, sess):
         if not sess:
+            return
+        argv = focus.attach_argv(sess)  # outside tmux: attach to the agent's pane, back here on detach
+        if argv:
+            self.c.def_prog_mode()
+            self.c.endwin()
+            subprocess.call(argv)
+            self.c.reset_prog_mode()
+            self.scr.clear()
             return
         ok, where = focus.focus(sess)
         self.message = f"{'→' if ok else '!'} {sess.get('project')} · {sess.get('agent')}: {where}"

@@ -74,7 +74,10 @@ $ wwi go 1
 → oura · codex: tmux pane %3 → iTerm2 tab
 ```
 
-- **tmux**: selects the pane, then raises the terminal tab the tmux client is in.
+- **tmux**: if the pane still exists, wherewasi goes there first. Inside the same tmux server, it switches
+  your client to the pane. From a plain terminal, such as an SSH login, `wwi go` becomes
+  `tmux attach` with that pane selected. Otherwise it selects the pane and raises the terminal tab the
+  tmux client is in.
 - **iTerm2 and Terminal.app**: selects the tab. macOS asks once whether wherewasi may control the terminal.
 - **WezTerm and kitty**: focuses the pane or window (kitty needs `allow_remote_control`).
 - **VS Code**: brings the project's window forward. Pick the terminal tab yourself.
@@ -110,6 +113,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi` / `wwi ls` | Inbox. Agents waiting on you come first. |
 | `wwi show [N\|project]` | The full card for one session. |
 | `wwi go N` | Jump to the agent's terminal tab or pane. In `wwi ls`, clicking a project name does the same. |
+| `wwi new ~/code/oura [claude\|codex]` | Start an agent in a new window of the `agents` tmux session. |
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
@@ -155,6 +159,33 @@ Codex ─────── notify (agent-turn-complete) ───────�
 - If you've moved on before the card is ready (you sent a new prompt, or the agent finished another turn),
   the stale card is dropped.
 
+## Run it on an always-on Mac (e.g. a Mac mini)
+
+You can run every agent on a Mac that stays on, and check on them from your phone or a laptop.
+
+1. **Network.** Install [Tailscale](https://tailscale.com) on all three devices and connect over it. Don't
+   open ports on your router.
+2. **Keep the Mac on.** In System Settings, turn on *Prevent automatic sleeping when the display is off*,
+   *Start up automatically after a power failure*, and *General → Sharing → Remote Login*.
+3. **Turn on automatic login** (*Users & Groups → Automatically log in as*). Otherwise the login keychain
+   stays locked when you come in over SSH, so Claude Code can't read its credentials and keeps asking you to
+   `/login`. As a stopgap, run `security unlock-keychain` in the SSH session. (macOS doesn't offer
+   automatic login while FileVault is on.)
+4. **Start agents with `wwi new`.** Each one gets its own window in a tmux session called `agents`, so it
+   keeps running when you disconnect, and `wwi go` can find it:
+   ```
+   wwi new ~/code/oura           # Claude Code
+   wwi new ~/code/web codex
+   ```
+5. **Phone.** Install the ntfy app and run `wwi phone setup` on the Mac. Subscribe to the topic it prints, or
+   scan the QR code. `wwi phone test` checks that pushes arrive. To answer an agent, open an SSH app
+   (Termius or Blink, with mosh if you like) and run `tmux attach -t agents`, or `wwi watch` and press Enter
+   on the session. For Claude sessions you can also use `claude rc` to pick the session up in the Claude app
+   on your phone.
+
+From the laptop, `ssh` to the Mac and run `wwi watch`: Enter attaches to the agent's pane, and detaching
+(`Ctrl-b d`) brings you back to the panel.
+
 ## Configuration
 
 Set these in `~/.wherewasi/config.json` or as environment variables:
@@ -164,6 +195,9 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `summarizer` | `WWI_SUMMARIZER` | `auto` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
 | `model` | `WWI_MODEL` | `claude-haiku-5-5` | The model for the `anthropic` backend. |
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
+| `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
+| `ntfy_server` / `ntfy_topic` / `ntfy_token` | | `https://ntfy.sh` / – / – | The ntfy server, topic and optional access token (for a server of your own). |
+| `ntfy_detail` | | `minimal` | `minimal` pushes only "oura · codex needs you". `full` also sends the question and options. ntfy.sh is a public server, so the question text is sent only if you choose `full`. |
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
@@ -202,6 +236,11 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 `wwi watch` 是一个实时面板（Textual）：左边按状态分组列出会话，右边是选中会话的卡片。上下键或鼠标选择，回车或双击跳到那个 agent 的终端，空格把卡片全屏，`i` 记想法。`wwi watch --plain` 是更轻的 curses 版本。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
 
 想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
+
+如果 agent 都跑在一台常开的 Mac（比如 Mac mini）上：用 `wwi new <目录> [claude|codex]` 在 tmux 会话 `agents`
+里开 agent；从 MacBook SSH 进来时，`wwi go` 和 `wwi watch` 里的回车会直接 `tmux attach` 到那个 pane。
+`wwi phone setup` 会把通知推到手机上的 ntfy app，默认只说“哪个项目在等你”，不带问题原文。具体步骤见上面的
+“Run it on an always-on Mac”一节。
 
 ## License
 

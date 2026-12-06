@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -145,18 +146,78 @@ return "miss"'''
     return _osascript(script) == "ok"
 
 
-def _focus_tmux(term: dict):
-    """Select the pane; return the tty of a client showing it, so the outer terminal can be raised too."""
+# ---------------------------------------------------------------- tmux
+
+AGENTS_SESSION = "agents"
+
+
+def _tmux_base(term: dict):
     tmux = _which("tmux")
     if not tmux:
-        return False, ""
-    base = [tmux] + (["-S", term["tmux_socket"]] if term.get("tmux_socket") else [])
+        return None
+    return [tmux] + (["-S", term["tmux_socket"]] if term.get("tmux_socket") else [])
+
+
+def tmux_pane_alive(term: dict):
+    """The tmux command (with its socket) if the recorded pane still exists, else None."""
+    pane = term.get("tmux_pane")
+    base = _tmux_base(term) if pane else None
+    if not base:
+        return None
+    try:
+        r = _run(base + ["display", "-p", "-t", pane, "#{pane_id}"])
+    except Exception:
+        return None
+    return base if r.returncode == 0 and r.stdout.strip() == pane else None
+
+
+def in_same_tmux(term: dict, env=None) -> bool:
+    """Is wwi itself running inside the tmux server that holds the pane?"""
+    env = os.environ if env is None else env
+    if not env.get("TMUX"):
+        return False
+    mine = env["TMUX"].split(",")[0]
+    return not term.get("tmux_socket") or mine == term["tmux_socket"]
+
+
+def attach_argv(sess: dict, env=None):
+    """For a terminal outside tmux (say, an SSH login from a laptop): the command that attaches to the agent's
+    tmux session and selects its pane. None when there is no live pane or we're already in tmux."""
+    env = os.environ if env is None else env
+    term = sess.get("term") or {}
+    if env.get("TMUX"):
+        return None
+    base = tmux_pane_alive(term)
+    if not base:
+        return None
     pane = term["tmux_pane"]
     try:
-        info = _run(base + ["display-message", "-p", "-t", pane, "#{session_name}"])
-        if info.returncode != 0:
-            return False, ""
-        session = info.stdout.strip()
+        session = _run(base + ["display", "-p", "-t", pane, "#{session_name}"]).stdout.strip()
+    except Exception:
+        return None
+    if not session:
+        return None
+    return base + ["attach", "-t", session, ";", "select-window", "-t", pane, ";", "select-pane", "-t", pane]
+
+
+def _focus_tmux_here(base, pane: str) -> bool:
+    """wwi runs in the same tmux server: move this client to the pane."""
+    try:
+        here = _run(base + ["display", "-p", "#{session_name}"]).stdout.strip()
+        there = _run(base + ["display", "-p", "-t", pane, "#{session_name}"]).stdout.strip()
+        if there and here != there:
+            _run(base + ["switch-client", "-t", pane])
+        ok = _run(base + ["select-window", "-t", pane]).returncode == 0
+        return _run(base + ["select-pane", "-t", pane]).returncode == 0 and ok
+    except Exception:
+        return False
+
+
+def _focus_tmux(base, term: dict):
+    """Select the pane; return the tty of a client showing it, so the outer terminal can be raised too."""
+    pane = term["tmux_pane"]
+    try:
+        session = _run(base + ["display", "-p", "-t", pane, "#{session_name}"]).stdout.strip()
         _run(base + ["select-window", "-t", pane])
         _run(base + ["select-pane", "-t", pane])
         clients = _run(base + ["list-clients", "-F", "#{client_tty} #{client_session}"]).stdout.split("\n")
@@ -168,6 +229,31 @@ def _focus_tmux(term: dict):
         return True, client
     except Exception:
         return False, ""
+
+
+def new_agent_window(directory: str, agent: str):
+    """Start an agent in a new window of the "agents" tmux session (created if needed). Returns (ok, message)."""
+    base = _tmux_base({})
+    if not base:
+        return False, "tmux is not installed (brew install tmux)"
+    directory = os.path.abspath(os.path.expanduser(directory))
+    if not os.path.isdir(directory):
+        return False, f"no such folder: {directory}"
+    name = os.path.basename(directory.rstrip("/")) or directory
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    # a login shell, so the agent finds its PATH; the window stays open as a shell when the agent exits
+    command = f"{shlex.quote(shell)} -lc {shlex.quote(f'{agent}; exec {shlex.quote(shell)} -l')}"
+    try:
+        exists = _run(base + ["has-session", "-t", AGENTS_SESSION]).returncode == 0
+        if exists:
+            r = _run(base + ["new-window", "-t", f"{AGENTS_SESSION}:", "-n", name, "-c", directory, command])
+        else:
+            r = _run(base + ["new-session", "-d", "-s", AGENTS_SESSION, "-n", name, "-c", directory, command])
+    except Exception as e:
+        return False, f"tmux failed: {e}"
+    if r.returncode != 0:
+        return False, f"tmux failed: {(r.stderr or r.stdout).strip()}"
+    return True, f"{agent} is starting in tmux session {AGENTS_SESSION!r}, window {name!r}"
 
 
 def _activate_app(program: str) -> bool:
@@ -188,8 +274,12 @@ def focus(sess: dict):
     tty = term.get("tty", "")
     done = []
 
-    if term.get("tmux_pane"):
-        ok, client_tty = _focus_tmux(term)
+    base = tmux_pane_alive(term) if term.get("tmux_pane") else None
+    if base and in_same_tmux(term):
+        if _focus_tmux_here(base, term["tmux_pane"]):
+            return True, f"tmux pane {term['tmux_pane']}"
+    elif base:  # a pane of a server we're not in: select it, then raise the terminal showing it
+        ok, client_tty = _focus_tmux(base, term)
         if ok:
             done.append(f"tmux pane {term['tmux_pane']}")
             tty = client_tty or tty

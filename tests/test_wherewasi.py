@@ -569,6 +569,131 @@ class CursesPanel(Base):
         self.assertEqual(text.clip("a  b", 6), "a  b  ")
 
 
+class FakeTmux:
+    """Answers the tmux commands focus.py runs. panes: pane id -> session name; `current` is wwi's own session."""
+
+    def __init__(self, panes, current=""):
+        self.panes, self.current, self.calls = panes, current, []
+
+    def __call__(self, cmd, timeout=5):
+        import subprocess
+
+        self.calls.append(cmd)
+        args = cmd[3:] if cmd[1:2] == ["-S"] else cmd[1:]
+        out, rc = "", 0
+        if args[0] == "display":
+            if "-t" in args:
+                pane = args[args.index("-t") + 1]
+                if pane not in self.panes:
+                    return subprocess.CompletedProcess(cmd, 1, "", f"can't find pane: {pane}")
+                out = pane if args[-1] == "#{pane_id}" else self.panes[pane]
+            else:
+                out = self.current
+        elif args[0] == "has-session":
+            rc = 0 if self.current else 1
+        elif args[0] == "list-clients":
+            out = ""
+        return subprocess.CompletedProcess(cmd, rc, out + "\n", "")
+
+    def ran(self, verb):
+        return [c for c in self.calls if verb in c]
+
+
+TMUX_SESS = {"key": "claude:t1", "project": "oura", "agent": "claude",
+             "term": {"tmux_socket": "/tmp/tmux-501/default", "tmux_pane": "%7", "tty": "/dev/ttys004"}}
+
+
+class Tmux(Base):
+    def setUp(self):
+        super().setUp()
+        mock.patch.object(focus, "_which", side_effect=lambda n: "/opt/homebrew/bin/" + n).start()
+        mock.patch.object(focus.sys, "platform", "darwin").start()
+        self.iterm = mock.patch.object(focus, "_focus_iterm", return_value=False).start()
+        self.terminal = mock.patch.object(focus, "_focus_terminal_app", return_value=True).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def use(self, tmux, env):
+        mock.patch.object(focus, "_run", tmux).start()
+        mock.patch.dict(os.environ, env).start()
+        if "TMUX" not in env:
+            os.environ.pop("TMUX", None)
+
+    def test_live_pane_wwi_in_the_same_tmux(self):
+        tmux = FakeTmux({"%7": "agents"}, current="main")
+        self.use(tmux, {"TMUX": "/tmp/tmux-501/default,123,0"})
+        ok, where = focus.focus(TMUX_SESS)
+        self.assertEqual((ok, where), (True, "tmux pane %7"))
+        self.assertEqual(tmux.calls[0], ["/opt/homebrew/bin/tmux", "-S", "/tmp/tmux-501/default",
+                                         "display", "-p", "-t", "%7", "#{pane_id}"])
+        self.assertEqual([c[3:] for c in tmux.calls if c[3] != "display"],
+                         [["switch-client", "-t", "%7"], ["select-window", "-t", "%7"], ["select-pane", "-t", "%7"]])
+        self.assertFalse(self.terminal.called)
+        self.assertIsNone(focus.attach_argv(TMUX_SESS))  # already in tmux: never attach inside it
+
+    def test_same_tmux_session_needs_no_switch(self):
+        tmux = FakeTmux({"%7": "agents"}, current="agents")
+        self.use(tmux, {"TMUX": "/tmp/tmux-501/default,123,0"})
+        self.assertTrue(focus.focus(TMUX_SESS)[0])
+        self.assertEqual(tmux.ran("switch-client"), [])
+        self.assertEqual(len(tmux.ran("select-pane")), 1)
+
+    def test_closed_pane_falls_back_to_the_terminal_app(self):
+        tmux = FakeTmux({}, current="main")
+        self.use(tmux, {"TMUX": "/tmp/tmux-501/default,123,0"})
+        ok, where = focus.focus(TMUX_SESS)
+        self.assertEqual((ok, where), (True, "Terminal tab"))
+        self.terminal.assert_called_once_with("/dev/ttys004")
+        self.assertEqual(tmux.ran("select-pane"), [])
+        os.environ.pop("TMUX")
+        self.assertIsNone(focus.attach_argv(TMUX_SESS))
+
+    def test_outside_tmux_go_attaches(self):
+        tmux = FakeTmux({"%7": "agents"})
+        self.use(tmux, {})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
+        out = io.StringIO()
+        out.isatty = lambda: True
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(cli.os, "execvp") as execvp, \
+                redirect_stdout(out):
+            cli.main(["go", "1"])
+        execvp.assert_called_once()
+        self.assertEqual(execvp.call_args.args[1],
+                         ["/opt/homebrew/bin/tmux", "-S", "/tmp/tmux-501/default", "attach", "-t", "agents",
+                          ";", "select-window", "-t", "%7", ";", "select-pane", "-t", "%7"])
+
+    def test_outside_tmux_without_a_terminal_selects_and_raises(self):
+        """A notification click runs `wwi go` with no tty: attaching is impossible, so select and raise."""
+        tmux = FakeTmux({"%7": "agents"})
+        self.use(tmux, {})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
+        with mock.patch.object(cli.os, "execvp") as execvp, redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["go", "1"]), 0)
+        self.assertFalse(execvp.called)
+        self.assertEqual(len(tmux.ran("select-pane")), 1)
+        self.assertTrue(self.terminal.called)
+
+    def test_new_creates_the_agents_session_then_adds_windows(self):
+        proj = Path(self.tmp.name) / "oura"
+        proj.mkdir()
+        tmux = FakeTmux({})
+        self.use(tmux, {"SHELL": "/bin/zsh"})
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["new", str(proj)]), 0)
+        (new,) = tmux.ran("new-session")
+        self.assertEqual(new[1:8], ["new-session", "-d", "-s", "agents", "-n", "oura", "-c"])
+        self.assertEqual(new[8], str(proj))
+        self.assertEqual(new[9], "/bin/zsh -lc 'claude; exec /bin/zsh -l'")
+        self.assertIn("agents", out.getvalue())
+        tmux.current = "agents"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["new", str(proj), "codex"]), 0)
+        (win,) = tmux.ran("new-window")
+        self.assertEqual(win[1:5], ["new-window", "-t", "agents:", "-n"])
+        self.assertIn("codex;", win[-1])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["new", str(proj / "missing")]), 1)
+
+
 class Phone(Base):
     ASK = "这周有没有便血？\n1. 有\n2. 没有"
 
@@ -745,7 +870,8 @@ class TextualPanel(Base):
             self.assertEqual(scr.sel, "codex:aa")
             card = str(scr.query_one("#card").border_title)
             self.assertIn("睡眠追踪", card)
-            with mock.patch.object(focus, "focus", return_value=(True, "tmux %1")) as f:
+            with mock.patch.object(focus, "focus", return_value=(True, "tmux %1")) as f, \
+                    mock.patch.object(focus, "attach_argv", return_value=None):
                 await pilot.click(RowW, offset=(5, 1))  # the first row is 睡眠追踪; click the second
                 rows = list(scr.query(RowW))
                 await pilot.click(rows[1])

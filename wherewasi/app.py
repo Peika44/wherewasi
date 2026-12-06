@@ -10,6 +10,7 @@ space the card full screen · i catch an idea · a show ended and old sessions �
 from __future__ import annotations
 
 import os
+import subprocess
 from typing import Optional
 
 from rich.text import Text
@@ -266,9 +267,16 @@ class InboxScreen(Screen):
 
     def action_jump(self) -> None:
         sess = self.selected()[1]
-        if sess:
-            self.say(f"→ {sess.get('project')} …")
-            self.jump(sess)
+        if not sess:
+            return
+        argv = focus.attach_argv(sess)  # outside tmux (over SSH, say): attach, and come back here on detach
+        if argv:
+            with self.app.suspend():
+                subprocess.call(argv)
+            self.run_worker(self.reload(), exclusive=True, group="reload")
+            return
+        self.say(f"→ {sess.get('project')} …")
+        self.jump(sess)
 
     @work(thread=True, exclusive=True, group="jump")
     def jump(self, sess: dict) -> None:
