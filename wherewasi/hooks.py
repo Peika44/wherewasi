@@ -27,7 +27,7 @@ def project_fields(cwd: str) -> dict:
     """project (the main repo's name, so every worktree of it is one project) and git (branch, worktree)."""
     git = gitinfo.identify(cwd) if cwd else None
     if not git:
-        return {"project": project_name(cwd)}
+        return {"project": project_name(cwd), "git": {}}  # empty, not missing: it may have just left a repo
     return {"project": git["project"], "git": git}
 
 

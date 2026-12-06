@@ -62,9 +62,10 @@ def live_status(sess: dict) -> str:
 def with_identity(sess: dict) -> dict:
     """project = the main repository's name, so every worktree of a repo is one project. Sessions recorded
     before wherewasi knew about worktrees get it worked out from their folder."""
-    git = sess.get("git")
-    if git is None and sess.get("cwd"):
-        git = gitinfo.identify_cached(sess["cwd"])
+    if "git" in sess:  # recorded by a hook that knows about worktrees; {} outside git
+        git = sess["git"]
+    else:
+        git = gitinfo.identify_cached(sess["cwd"]) if sess.get("cwd") else None
     return dict(sess, project=git["project"], git=git) if git else sess
 
 
@@ -307,9 +308,16 @@ def cmd_note(args) -> int:
 
 
 def _project_for(cwd: str):
-    """Which project a folder belongs to: a known agent session's folder, else the git root, else the inbox."""
+    """Which project a folder belongs to: its git repo (any worktree of it), else a known agent session's
+    folder, else the inbox. The session, when there is one in that checkout, gives the idea its context."""
     cwd = os.path.abspath(cwd)
     sessions = sorted(store.load_sessions().values(), key=lambda s: -len(s.get("cwd") or ""))
+    git = gitinfo.identify(cwd)
+    if git:
+        top = git["toplevel"]
+        inside = [s for s in sessions if s.get("cwd") and _within(os.path.realpath(s["cwd"]), top)]
+        latest = max(inside, key=lambda x: x.get("updated", 0)) if inside else None
+        return git["project"], top, latest
     for s in sessions:
         sc = s.get("cwd") or ""
         if sc and (cwd == sc or cwd.startswith(sc.rstrip("/") + "/")):
@@ -320,6 +328,10 @@ def _project_for(cwd: str):
     if git:
         return git["project"], git["toplevel"], None
     return "inbox", cwd, None
+
+
+def _within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
 
 
 def open_ideas(project=None):

@@ -31,12 +31,13 @@ def find(rows, title=lambda s: s.get("project", "?"), now=None) -> dict:
             item["text"] = f"和 {item['other']} 改了同一批文件" if zh else f"editing the same files as {item['other']}"
         out.setdefault(sess["key"], []).append(item)
 
-    # / and the home folder aren't projects: agents started there for a quick question share them harmlessly
+    # / and the home folder (unless it is a repo) aren't projects: agents started there for a quick
+    # question share them harmlessly
     not_projects = {"/", os.path.realpath(os.path.expanduser("~"))}
     by_dir = {}
     for s in active:
         d = os.path.realpath(s["cwd"])
-        if d not in not_projects:
+        if d not in not_projects or s.get("git"):
             by_dir.setdefault(d, []).append(s)
     for group in by_dir.values():
         if len(group) > 1:
@@ -53,7 +54,12 @@ def find(rows, title=lambda s: s.get("project", "?"), now=None) -> dict:
         tops = {s["git"]["toplevel"] for s in group}
         if len(tops) < 2:
             continue  # all in one checkout: the same-folder check covers what matters
-        dirty = {t: set(gitinfo.dirty_files(t, now)) for t in tops}
+        dirty = {}
+        for t in tops:
+            try:
+                dirty[t] = set(gitinfo.dirty_files(t, now))
+            except Exception:
+                dirty[t] = set()  # can't tell for this checkout: no overlap warning, the others still count
         for s in group:
             for o in group:
                 a, b = s["git"]["toplevel"], o["git"]["toplevel"]

@@ -983,10 +983,6 @@ class TextualPanel(Base):
         self.run_app(body)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -1044,7 +1040,7 @@ class Worktrees(Base):
         self.prompt("n", self.plain)
         sess = store.get_session("claude:n")
         self.assertEqual(sess["project"], "notes")
-        self.assertNotIn("git", sess)
+        self.assertEqual(sess["git"], {})
         self.assertEqual(cli.title(sess), "notes")
         self.assertIsNone(gitinfo.identify(str(self.plain / "gone")))
 
@@ -1143,3 +1139,64 @@ class Worktrees(Base):
             self.prompt("a", self.repo)
             self.prompt("b", self.wt)
             run_claude_hook({"session_id": "a", "cwd": str(self.repo), "hook_event_name": "Stop"})
+
+    def test_an_agent_in_home_does_not_take_the_ideas(self):
+        run_claude_hook({"session_id": "h", "cwd": os.path.expanduser("~"), "hook_event_name": "Stop"})
+        with mock.patch.object(os, "getcwd", return_value=str(self.wt)), redirect_stdout(io.StringIO()):
+            cli.main(["idea", "登录页加记住我"])
+        self.assertEqual(store.load_ideas()[-1]["project"], "oura")
+
+    def test_leaving_the_repo_drops_its_name(self):
+        self.prompt("a", self.wt)
+        self.prompt("a", self.plain)
+        sess = cli.with_identity(store.get_session("claude:a"))
+        self.assertEqual(cli.title(sess), "notes")
+
+    def test_git_failing_keeps_the_same_folder_warning(self):
+        self.prompt("a", self.repo)
+        self.prompt("b", self.repo, "写测试")
+        self.prompt("c", self.wt)
+        with mock.patch.object(gitinfo, "_git", return_value=None):
+            w = self.warnings()
+        self.assertEqual([x["kind"] for x in w["claude:a"]], ["same_dir"])
+        self.assertEqual(w["claude:c"], [])
+        with mock.patch.object(gitinfo, "_read_cache", side_effect=PermissionError):
+            self.assertEqual([x["kind"] for x in self.warnings()["claude:b"]], ["same_dir"])
+
+    def test_a_git_failure_is_not_cached_as_no_changes(self):
+        (self.repo / "app.py").write_text("changed\n")
+        self.assertEqual(gitinfo.dirty_files(str(self.repo), now=1000), ["app.py"])
+        with mock.patch.object(gitinfo, "_git", return_value=None):
+            self.assertEqual(gitinfo.dirty_files(str(self.repo), now=1100), ["app.py"])  # the last answer
+            with self.assertRaises(OSError):
+                gitinfo.dirty_files(str(self.wt), now=1100)
+        self.assertEqual(gitinfo.dirty_files(str(self.wt), now=1101), [])  # asked again, not cached
+
+    def test_two_processes_at_once_run_git_once(self):
+        import threading
+        calls = []
+        real = gitinfo._git
+        gate = threading.Event()
+
+        def slow(cwd, *args, **kw):
+            calls.append(args[0])
+            gate.wait(0.3)
+            return real(cwd, *args, **kw)
+        with mock.patch.object(gitinfo, "_git", side_effect=slow):
+            # flock is per open file, so two threads behave like two processes
+            ts = [threading.Thread(target=gitinfo.dirty_files, args=(str(self.repo), 1000)) for _ in range(2)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        self.assertEqual(calls, ["diff"])
+
+    def test_a_repo_in_home_still_warns(self):
+        home = Path(os.path.realpath(self.tmp.name)) / "home"
+        make_repo(home)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.prompt("a", home)
+            self.prompt("b", home, "写测试")
+            self.assertEqual([x["kind"] for x in self.warnings()["claude:a"]], ["same_dir"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,7 @@ identify() runs one `git rev-parse` (a few milliseconds), so hooks can call it. 
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -73,28 +74,49 @@ def _cache_path():
     return store.home() / "dirty_cache.json"
 
 
+@contextlib.contextmanager
+def _cache_lock():
+    """Held while one process reads git, so two at once don't both run it. Separate from the store's lock,
+    which hooks wait on: git diff can take seconds."""
+    f = open(store.home() / ".dirty_cache.lock", "a+")
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        yield
+    finally:
+        f.close()
+
+
+def _read_cache() -> dict:
+    try:
+        return json.loads(_cache_path().read_text("utf-8"))
+    except Exception:
+        return {}
+
+
 def dirty_files(toplevel: str, now=None) -> list:
     """Files with uncommitted changes in a checkout (`git diff --name-only HEAD`), relative to its root.
-    Read at most once every CACHE_SECONDS per checkout; the cache is shared by every wwi process."""
+    Read at most once every CACHE_SECONDS per checkout; the cache is shared by every wwi process.
+    Raises OSError when git can't tell (timeout, broken repo) and there's no earlier answer to fall back on."""
     now = time.time() if now is None else now
-    with store.locked():
-        try:
-            cache = json.loads(_cache_path().read_text("utf-8"))
-        except Exception:
-            cache = {}
-    hit = cache.get(toplevel)
-    if hit and now - hit.get("at", 0) < CACHE_SECONDS:
-        return hit["files"]
-    out = _git(toplevel, "diff", "--name-only", "HEAD", timeout=5.0)
-    files = sorted(set((out or "").split("\n")) - {""})
-    with store.locked():
-        try:
-            cache = json.loads(_cache_path().read_text("utf-8"))
-        except Exception:
-            cache = {}
+    with _cache_lock():
+        cache = _read_cache()
+        hit = cache.get(toplevel)
+        if hit and now - hit.get("at", 0) < CACHE_SECONDS:
+            return hit["files"]
+        out = _git(toplevel, "diff", "--name-only", "HEAD", timeout=5.0)
+        if out is None:  # a failure isn't "nothing changed": keep the last answer, ask again next time
+            if hit:
+                return hit["files"]
+            raise OSError(f"git diff failed in {toplevel}")
+        files = sorted(set(out.split("\n")) - {""})
         cache = {k: v for k, v in cache.items() if now - v.get("at", 0) < 3600}
         cache[toplevel] = {"at": now, "files": files}
         tmp = _cache_path().with_name("dirty_cache.json.tmp")
         tmp.write_text(json.dumps(cache), "utf-8")
         os.replace(tmp, _cache_path())
-    return files
+        return files
