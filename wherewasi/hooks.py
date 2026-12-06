@@ -210,11 +210,38 @@ def find_codex_rollout(thread_id: str):
     return max(hits, key=os.path.getmtime) if hits else None
 
 
+def codex_originator(rollout: str) -> str:
+    """Which client ran the thread, from the rollout's first line (session_meta). "" if it can't be read."""
+    try:
+        with open(rollout, encoding="utf-8") as f:
+            meta = json.loads(f.readline())
+        if meta.get("type") != "session_meta":
+            return ""
+        return str((meta.get("payload") or {}).get("originator") or "")
+    except Exception:
+        return ""
+
+
+def ignored_codex_thread(rollout) -> bool:
+    """Turns that aren't a terminal agent: the Codex Desktop app (ChatGPT), which shares config.toml's notify and
+    notifies on its own, and its background model calls (safety checks, suggestions, titles), which leave no
+    rollout. An unreadable rollout is not ignored: better one notification too many than a missed one."""
+    return not rollout or "desktop" in codex_originator(rollout).lower()
+
+
 def handle_codex(payload: dict) -> None:
     if payload.get("type") != "agent-turn-complete":
         return
     tid = payload.get("thread-id") or payload.get("thread_id") or "unknown"
     key = f"codex:{tid}"
+    current = store.get_session(key) or {}
+    rollout = current.get("rollout_path")
+    if not (rollout and os.path.isfile(rollout)):  # moved or deleted since: look again
+        rollout = find_codex_rollout(tid)
+    if ignored_codex_thread(rollout):
+        if current:
+            store.delete_session(key)
+        return
     cwd = payload.get("cwd") or os.getcwd()
     inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
@@ -222,7 +249,6 @@ def handle_codex(payload: dict) -> None:
     asst = (payload.get("last-assistant-message") or "").strip()
     store.append_event({"agent": "codex", "event": "agent-turn-complete", "key": key})
 
-    current = store.get_session(key) or {}
     recent = list(current.get("recent") or [])
     if user_text:
         recent.append({"role": "user", "text": user_text})
@@ -240,9 +266,8 @@ def handle_codex(payload: dict) -> None:
         "recent": cap_recent(recent),
         "term": _term(),
         "branch": git_branch(cwd) or None,  # None: not written outside a repo
+        "rollout_path": rollout,
     }
-    if not current.get("rollout_path"):
-        fields["rollout_path"] = find_codex_rollout(tid)
     sess = store.update_session(key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True)
     spawn_worker(key, sess["turn"], do_notify=True)
 
