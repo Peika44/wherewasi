@@ -7,7 +7,7 @@ import shutil
 import sys
 import time
 
-from . import __version__, focus, hooks, install, store
+from . import __version__, conflicts, focus, gitinfo, hooks, install, store
 from .text import display_width, fit, has_cjk, strip_wrappers, trunc
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
@@ -59,9 +59,26 @@ def live_status(sess: dict) -> str:
     return status
 
 
+def with_identity(sess: dict) -> dict:
+    """project = the main repository's name, so every worktree of a repo is one project. Sessions recorded
+    before wherewasi knew about worktrees get it worked out from their folder."""
+    git = sess.get("git")
+    if git is None and sess.get("cwd"):
+        git = gitinfo.identify_cached(sess["cwd"])
+    return dict(sess, project=git["project"], git=git) if git else sess
+
+
+def title(sess: dict) -> str:
+    """oura · fix-login: the project, then the worktree's name or the branch."""
+    label = gitinfo.label(sess.get("git"))
+    project = sess.get("project") or "?"
+    return f"{project} · {label}" if label else project
+
+
 def inbox(show_all: bool = False):
     rows = []
     for sess in store.load_sessions().values():
+        sess = with_identity(sess)
         st = live_status(sess)
         if not show_all and st == "ended":
             continue
@@ -69,6 +86,13 @@ def inbox(show_all: bool = False):
             continue
         rows.append((st, sess))
     rows.sort(key=lambda r: (ORDER.get(r[0], 3), -(r[1].get("status_since") or 0)))
+    try:
+        found = conflicts.find(rows, title)
+    except Exception:
+        store.log_error("conflicts")
+        found = {}
+    for _, sess in rows:
+        sess["warnings"] = found.get(sess["key"], [])
     return rows
 
 
@@ -78,6 +102,14 @@ def user_text(sess: dict, field: str) -> str:
 
 
 def next_line(st: str, sess: dict) -> str:
+    warn = sess.get("warnings") or []
+    if warn:
+        rest = _next_line(st, sess)
+        return f"⚠ {warn[0]['text']}" + (f" · {rest}" if rest else "")
+    return _next_line(st, sess)
+
+
+def _next_line(st: str, sess: dict) -> str:
     card = sess.get("card") or {}
     if st == "working":
         return "… " + (user_text(sess, "last_user") or card.get("goal") or "")
@@ -91,7 +123,7 @@ def next_line(st: str, sess: dict) -> str:
 
 
 def project_width(rows) -> int:
-    return min(18, max([display_width(s.get("project", "")) for _, s in rows] + [7]) + 1)
+    return min(28, max([display_width(title(s)) for _, s in rows] + [7]) + 1)
 
 
 def ls_header(proj_w: int) -> str:
@@ -116,7 +148,7 @@ def cmd_ls(args) -> int:
     links = focus.links_enabled()
     for i, (st, sess) in enumerate(rows, 1):
         label = _color(f"{LABEL.get(st, st):<10}", COLOR.get(st, "0"))
-        project = fit(sess.get("project", "?"), proj_w)
+        project = fit(title(sess), proj_w)
         if links and sess.get("term"):
             project = focus.hyperlink(project, focus.url_for(sess["key"]))
         print(f"{i:>2}  {label}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
@@ -143,7 +175,7 @@ def _resolve(target):
         if sess["key"] == target:
             return st, sess
     for st, sess in rows:
-        if sess["key"].split(":", 1)[-1].startswith(target) or sess.get("project") == target:
+        if sess["key"].split(":", 1)[-1].startswith(target) or target in (sess.get("project"), title(sess)):
             return st, sess
     return None, None
 
@@ -158,7 +190,12 @@ def card_view(st: str, sess: dict) -> dict:
                          asked="You last said", ideas="Ideas for this project"))
     goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
     last = user_text(sess, "last_user")
-    rows = [(k, L[k], v) for k, v in (
+    warn_rows = []
+    for w in sess.get("warnings") or []:
+        files = w.get("files") or []
+        shown = ", ".join(files[:8]) + (f" (+{len(files) - 8})" if len(files) > 8 else "")
+        warn_rows.append(("warning", "⚠", w["text"] + (f"：{shown}" if zh and files else f": {shown}" if files else "")))
+    rows = warn_rows + [(k, L[k], v) for k, v in (
         ("goal", goal),
         ("asked", last if last not in (goal, user_text(sess, "goal")) else ""),
         ("done", card.get("done")),
@@ -169,7 +206,7 @@ def card_view(st: str, sess: dict) -> dict:
         "decide": card.get("decide") or "", "options": list(card.get("options") or []),
         "note": sess.get("note") or "", "note_ago": ago(sess.get("note_at")),
         "ideas": open_ideas(sess.get("project")),
-        "project": sess.get("project") or "?", "agent": sess.get("agent") or "?", "cwd": sess.get("cwd") or "",
+        "project": sess.get("project") or "?", "title": title(sess), "agent": sess.get("agent") or "?", "cwd": sess.get("cwd") or "",
         "status": st, "ago": ago(sess.get("status_since")), "source": sess.get("card_source", "-"), "key": sess["key"],
     }
 
@@ -181,10 +218,10 @@ def cmd_show(args) -> int:
         return 1
     v = card_view(st, sess)
     L = v["labels"]
-    title = _color(f"{v['project']} · {v['agent']} · {LABEL.get(st, st)} ({v['ago']})", COLOR.get(st, "1"))
+    head = _color(f"{v['title']} · {v['agent']} · {LABEL.get(st, st)} ({v['ago']})", COLOR.get(st, "1"))
     if focus.links_enabled() and sess.get("term"):
-        title = focus.hyperlink(title, focus.url_for(sess["key"]))
-    print(title)
+        head = focus.hyperlink(head, focus.url_for(sess["key"]))
+    print(head)
     print(_dim(v["cwd"]))
     print()
     pad = 10 if v["zh"] else 13
@@ -225,7 +262,7 @@ def cmd_go(args) -> int:
 
 
 def cmd_new(args) -> int:
-    ok, msg = focus.new_agent_window(args.dir, args.agent)
+    ok, msg = focus.new_agent_window(args.dir, args.agent, args.worktree or "")
     if not ok:
         print(f"! {msg}")
         return 1
@@ -278,12 +315,10 @@ def _project_for(cwd: str):
         if sc and (cwd == sc or cwd.startswith(sc.rstrip("/") + "/")):
             same = [x for x in sessions if x.get("cwd") == sc]
             latest = max(same, key=lambda x: x.get("updated", 0))
-            return latest.get("project") or os.path.basename(sc), sc, latest
-    d = cwd
-    while d and d != os.path.dirname(d):
-        if os.path.exists(os.path.join(d, ".git")):
-            return os.path.basename(d), d, None
-        d = os.path.dirname(d)
+            return with_identity(latest).get("project") or os.path.basename(sc), sc, latest
+    git = gitinfo.identify(cwd)
+    if git:
+        return git["project"], git["toplevel"], None
     return "inbox", cwd, None
 
 
@@ -501,6 +536,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("new", help="start an agent in a new window of the 'agents' tmux session")
     s.add_argument("dir", help="the project folder")
     s.add_argument("agent", nargs="?", default="claude", choices=["claude", "codex"])
+    s.add_argument("--worktree", "-w", metavar="NAME", help="give the agent its own git worktree (never removed)")
     s.set_defaults(func=cmd_new)
 
     s = sub.add_parser("note", help="leave yourself a note on the session in this folder")

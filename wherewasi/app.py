@@ -78,7 +78,7 @@ class SessionRow(Widget):
         bar = Text("  ", style=f"on {color}") if mine else Text("  ")
         meta = f"{self.sess.get('agent', '?')} · {cli.ago(self.sess.get('status_since'))}"
         first = Text.assemble(bar, " ", ("● ", color),
-                              (one_line(self.sess.get("project")) or "?", f"bold {BRIGHT if mine else TEXT}"),
+                              (one_line(cli.title(self.sess)) or "?", f"bold {BRIGHT if mine else TEXT}"),
                               "  ", (meta, GREY))
         second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
         width = max(1, self.size.width)
@@ -212,7 +212,7 @@ class InboxScreen(Screen):
             box.border_title = ""
             return
         where = (v["cwd"] or "").replace(os.path.expanduser("~"), "~", 1)
-        box.border_title = f"[b {BRIGHT}]{escape(v['project'])}[/]  [{GREY}]{escape(v['agent'])} · {escape(where)}[/]"
+        box.border_title = f"[b {BRIGHT}]{escape(v['title'])}[/]  [{GREY}]{escape(v['agent'])} · {escape(where)}[/]"
         box.border_subtitle = f"[{STATUS_COLOR.get(st, GREY)}]●[/] [{GREY}]{escape(cli.LABEL.get(st, st))} · {v['ago']}[/]"
         L = v["labels"]
         widgets = [self.field(label, value) for _, label, value in v["rows"]]

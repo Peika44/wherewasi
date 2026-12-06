@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wherewasi import cli, focus, hooks, install, notify, store, summarize, text, tui  # noqa: E402
+from wherewasi import cli, focus, gitinfo, hooks, install, notify, store, summarize, text, tui  # noqa: E402
 
 
 def write_transcript(path, entries):
@@ -223,7 +223,8 @@ class Ideas(Base):
             cli.main(["idea", "周总结里加咖啡因时间线"])
             cli.main(["idea", "-p", "inbox", "wwi", "go", "跳到", "tmux"])
         ideas = store.load_ideas()
-        self.assertEqual(ideas[0]["project"], os.path.basename(cwd))
+        expected = (gitinfo.identify(cwd) or {}).get("project") or os.path.basename(cwd)  # a worktree: its repo
+        self.assertEqual(ideas[0]["project"], expected)
         self.assertEqual(ideas[0]["context"], "加每周总结")
         self.assertEqual(ideas[1]["text"], "wwi go 跳到 tmux")
         with redirect_stdout(io.StringIO()) as out:
@@ -672,6 +673,34 @@ class Tmux(Base):
         self.assertEqual(len(tmux.ran("select-pane")), 1)
         self.assertTrue(self.terminal.called)
 
+    def test_new_with_a_worktree(self):
+        repo = make_repo(Path(self.tmp.name) / "oura")
+        tmux = FakeTmux({})
+        self.use(tmux, {"SHELL": "/bin/zsh"})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["new", str(repo), "--worktree", "fix-login"]), 0)
+        (new,) = tmux.ran("new-session")
+        self.assertEqual(new[8], str(repo))  # Claude Code makes the worktree itself
+        self.assertEqual(new[9], "/bin/zsh -lc 'claude -w fix-login; exec /bin/zsh -l'")
+        tmux.current = "agents"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["new", str(repo), "codex", "--worktree", "sleep-goal"]), 0)
+        (win,) = tmux.ran("new-window")
+        path = os.path.realpath(repo / ".worktrees" / "sleep-goal")
+        self.assertEqual(os.path.realpath(win[win.index("-c") + 1]), path)
+        self.assertIn("codex;", win[-1])
+        git = gitinfo.identify(path)
+        self.assertEqual((git["project"], git["branch"], git["worktree"]), ("oura", "sleep-goal", "sleep-goal"))
+        self.assertEqual(git_out(repo, "status", "--porcelain"), "")  # .worktrees/ is kept out of git status
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["new", str(repo), "codex", "--worktree", "sleep-goal"]), 1)  # exists
+        self.assertIn("git worktree add failed", out.getvalue())
+        plain = Path(self.tmp.name) / "notes"
+        plain.mkdir()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["new", str(plain), "codex", "--worktree", "x"]), 1)
+            self.assertEqual(cli.main(["new", str(repo), "--worktree=-rf"]), 1)
+
     def test_new_creates_the_agents_session_then_adds_windows(self):
         proj = Path(self.tmp.name) / "oura"
         proj.mkdir()
@@ -956,3 +985,161 @@ class TextualPanel(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git_out(cwd, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+                          env=dict(os.environ, **GIT_ENV)).stdout.strip()
+
+
+def make_repo(path, files=("app.py", "README.md")):
+    path.mkdir(parents=True)
+    git_out(path, "init", "-q", "-b", "main")
+    for f in files:
+        (path / f).write_text("v1\n")
+    git_out(path, "add", ".")
+    git_out(path, "commit", "-q", "-m", "init")
+    return path
+
+
+class Worktrees(Base):
+    def setUp(self):
+        super().setUp()
+        root = Path(os.path.realpath(self.tmp.name))
+        self.repo = make_repo(root / "oura")
+        self.wt = root / "oura-login"
+        git_out(self.repo, "worktree", "add", "-q", str(self.wt), "-b", "fix-login")
+        self.plain = root / "notes"
+        self.plain.mkdir()
+        gitinfo.identify_cached.cache_clear()
+
+    def prompt(self, sid, cwd, text="改登录页"):
+        run_claude_hook({"session_id": sid, "cwd": str(cwd), "hook_event_name": "UserPromptSubmit", "prompt": text})
+
+    def test_main_checkout_and_worktree_are_one_project(self):
+        self.prompt("m", self.repo)
+        self.prompt("w", self.wt / "")
+        main, wt = store.get_session("claude:m"), store.get_session("claude:w")
+        self.assertEqual((main["project"], main["git"]["branch"], main["git"]["worktree"]), ("oura", "main", ""))
+        self.assertEqual((wt["project"], wt["git"]["branch"], wt["git"]["worktree"]), ("oura", "fix-login", "oura-login"))
+        self.assertEqual(cli.title(main), "oura · main")
+        self.assertEqual(cli.title(wt), "oura · oura-login")
+        out = ls_output()
+        self.assertIn("oura · main", out)
+        self.assertIn("oura · oura-login", out)
+
+    def test_a_subfolder_and_a_detached_head(self):
+        (self.wt / "src").mkdir()
+        git_out(self.wt, "checkout", "-q", "--detach")
+        git = gitinfo.identify(str(self.wt / "src"))
+        self.assertEqual((git["project"], git["branch"], git["worktree"]), ("oura", "", "oura-login"))
+        self.assertEqual(gitinfo.label(git), "oura-login")
+
+    def test_not_a_git_repository(self):
+        self.prompt("n", self.plain)
+        sess = store.get_session("claude:n")
+        self.assertEqual(sess["project"], "notes")
+        self.assertNotIn("git", sess)
+        self.assertEqual(cli.title(sess), "notes")
+        self.assertIsNone(gitinfo.identify(str(self.plain / "gone")))
+
+    def test_sessions_recorded_before_this_are_shown_the_same_way(self):
+        store.update_session("claude:old", {"agent": "claude", "cwd": str(self.wt), "project": "oura-login",
+                                            "status": "idle", "status_since": time.time()})
+        self.assertIn("oura · oura-login", ls_output())
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "1"])
+        self.assertIn("oura · oura-login", out.getvalue())
+
+    def test_ideas_from_a_worktree_go_to_the_repo(self):
+        self.prompt("w", self.wt)
+        with mock.patch.object(os, "getcwd", return_value=str(self.wt)), redirect_stdout(io.StringIO()):
+            cli.main(["idea", "登录页加记住我"])
+        self.prompt("i", self.wt, "++ 登录失败要有提示")
+        self.assertEqual([i["project"] for i in store.load_ideas()], ["oura", "oura"])
+        store.update_session("claude:w", {"cwd": str(self.plain / "elsewhere")})  # no session to go by
+        with mock.patch.object(os, "getcwd", return_value=str(self.wt)), redirect_stdout(io.StringIO()):
+            cli.main(["idea", "第三个"])
+        self.assertEqual(store.load_ideas()[-1]["project"], "oura")
+
+    def warnings(self):
+        return {s["key"]: s["warnings"] for _, s in cli.inbox()}
+
+    def test_two_agents_in_one_folder(self):
+        self.prompt("a", self.repo)
+        self.prompt("b", self.repo, "写测试")
+        run_claude_hook({"session_id": "b", "cwd": str(self.repo), "hook_event_name": "Stop"})  # your turn
+        w = self.warnings()
+        self.assertEqual([x["kind"] for x in w["claude:a"]], ["same_dir"])
+        self.assertEqual(w["claude:b"][0]["text"], "同一目录有两个 agent")
+        self.assertIn("⚠ 同一目录有两个 agent", ls_output())
+        store.update_session("claude:b", {"status": "ended"})
+        self.assertEqual(self.warnings()["claude:a"], [])
+
+    def test_root_and_home_are_not_projects(self):
+        for d in ("/", os.path.expanduser("~")):
+            for sid in ("a", "b"):
+                run_claude_hook({"session_id": sid + d, "cwd": d, "hook_event_name": "Stop"})
+        self.assertEqual(sum(map(len, self.warnings().values())), 0)
+
+    def test_only_running_or_your_turn_count(self):
+        self.prompt("a", self.repo)
+        run_claude_hook({"session_id": "b", "cwd": str(self.repo), "hook_event_name": "Notification",
+                         "message": "Claude needs your permission to use Bash"})
+        self.assertEqual(store.get_session("claude:b")["status"], "needs_you")
+        self.assertEqual(self.warnings()["claude:a"], [])
+
+    def test_two_worktrees_editing_the_same_files(self):
+        self.prompt("a", self.repo)
+        self.prompt("b", self.wt)
+        (self.repo / "app.py").write_text("main change\n")
+        (self.repo / "README.md").write_text("main change\n")
+        (self.wt / "app.py").write_text("login change\n")
+        w = self.warnings()
+        self.assertEqual([(x["kind"], x["files"]) for x in w["claude:a"]], [("overlap", ["app.py"])])
+        self.assertEqual(w["claude:b"][0]["text"], "和 oura · main 改了同一批文件")
+        with redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "oura · oura-login"])
+        self.assertIn("app.py", out.getvalue())
+        self.assertIn("和 oura · main 改了同一批文件", out.getvalue())
+
+    def test_different_files_are_fine(self):
+        self.prompt("a", self.repo)
+        self.prompt("b", self.wt)
+        (self.repo / "README.md").write_text("main change\n")
+        (self.wt / "app.py").write_text("login change\n")
+        self.assertEqual(self.warnings(), {"claude:a": [], "claude:b": []})
+
+    def test_changed_files_are_read_at_most_every_30_seconds(self):
+        self.prompt("a", self.repo)
+        self.prompt("b", self.wt)
+        real = gitinfo._git
+        diffs = []
+
+        def counting(cwd, *args, **kw):
+            if args[:1] == ("diff",):
+                diffs.append(cwd)
+            return real(cwd, *args, **kw)
+        with mock.patch.object(gitinfo, "_git", side_effect=counting):
+            gitinfo.dirty_files(str(self.repo), now=1000)
+            self.assertEqual(len(diffs), 1)
+            (self.repo / "app.py").write_text("changed later\n")
+            self.assertEqual(gitinfo.dirty_files(str(self.repo), now=1029), [])  # cached
+            self.assertEqual(gitinfo.dirty_files(str(self.repo), now=1031), ["app.py"])
+            self.assertEqual(len(diffs), 2)
+            ls_output()
+            ls_output()
+            self.assertEqual(len(diffs), 4)  # both checkouts once, then the cache
+
+    def test_hooks_never_run_git_diff(self):
+        real = gitinfo._git
+        with mock.patch.object(gitinfo, "_git", side_effect=lambda cwd, *a, **kw: (
+                self.fail("git diff in a hook") if a[:1] == ("diff",) else real(cwd, *a, **kw))):
+            self.prompt("a", self.repo)
+            self.prompt("b", self.wt)
+            run_claude_hook({"session_id": "a", "cwd": str(self.repo), "hook_event_name": "Stop"})

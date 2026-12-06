@@ -34,7 +34,7 @@ def row_parts(i, st, sess, width, proj_w=16):
     word = cli.LABEL.get(st, st)
     pre = f"{i:>2}  "
     head = " " * max(0, 10 - display_width(word)) + f"{cli.ago(sess.get('status_since')):>4}  " \
-        f"{sess.get('agent', '?'):<7}{fit(sess.get('project', '?'), proj_w)} "
+        f"{sess.get('agent', '?'):<7}{fit(cli.title(sess), proj_w)} "
     used = display_width(pre + word + head)
     return pre, word, head + fit(cli.next_line(st, sess), max(0, width - used))
 

@@ -116,6 +116,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi show [N\|project]` | The full card for one session. |
 | `wwi go N` | Jump to the agent's terminal tab or pane. In `wwi ls`, clicking a project name does the same. |
 | `wwi new ~/code/oura [claude\|codex]` | Start an agent in a new window of the `agents` tmux session. |
+| `wwi new ~/code/oura [claude\|codex] --worktree NAME` | The same, in its own git worktree (`claude -w NAME`; for Codex, `git worktree add .worktrees/NAME -b NAME`). Never removed for you. |
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
@@ -160,6 +161,23 @@ Codex ─────── notify (agent-turn-complete) ───────�
   options. A model card replaces it a few seconds later.
 - If you've moved on before the card is ready (you sent a new prompt, or the agent finished another turn),
   the stale card is dropped.
+
+## Two agents, one repo
+
+wherewasi knows about git worktrees: every worktree of a repo shows as the same project, with the
+worktree's name (or the branch) after it, like `oura · fix-login`, and ideas you note in any of them
+land on the repo.
+
+- **Give each agent its own worktree.** Two agents in one folder overwrite each other's edits and
+  half-finished builds. `wwi new ~/code/oura --worktree fix-login` starts one in its own; `wwi ls` puts
+  ⚠ *two agents in the same folder* on both when they share one anyway.
+- **Split the work by module.** Worktrees keep the files apart, not the merge. Hand out tasks that touch
+  different parts of the code. When two running agents have uncommitted changes to the same files,
+  both get ⚠ *editing the same files as …*, and the card lists the files. (Checked from `git diff` at
+  most every 30 seconds, outside the hooks.)
+- **Stagger what they share outside git.** A worktree doesn't copy the iOS simulator, a dev server's
+  port, a local database or a cache folder. Give each agent its own port or database, or keep the
+  tasks that need the simulator to one agent at a time.
 
 ## Run it on an always-on Mac (e.g. a Mac mini)
 
@@ -238,6 +256,10 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 `wwi watch` 是一个实时面板（Textual）：左边按状态分组列出会话，右边是选中会话的卡片。上下键或鼠标选择，回车或双击跳到那个 agent 的终端，空格把卡片全屏，`i` 记想法。`wwi watch --plain` 是更轻的 curses 版本。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
 
 想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
+
+同一个仓库开两个 agent 时，给每个 agent 一个 git worktree（`wwi new <目录> --worktree <名字>`）。
+wherewasi 会把同一仓库的各个 worktree 认成一个项目，显示成 "oura · <分支或 worktree 名>"。两个 agent 在同一目录，
+或者在不同 worktree 里改了同一批文件时，会标 ⚠。按模块分任务；模拟器、端口、数据库这些共享资源要错开用。
 
 如果 agent 都跑在一台常开的 Mac（比如 Mac mini）上：用 `wwi new <目录> [claude|codex]` 在 tmux 会话 `agents`
 里开 agent；从 MacBook SSH 进来时，`wwi go` 和 `wwi watch` 里的回车会直接 `tmux attach` 到那个 pane。

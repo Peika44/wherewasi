@@ -231,8 +231,43 @@ def _focus_tmux(base, term: dict):
         return False, ""
 
 
-def new_agent_window(directory: str, agent: str):
-    """Start an agent in a new window of the "agents" tmux session (created if needed). Returns (ok, message)."""
+WORKTREES = ".worktrees"
+
+
+def add_codex_worktree(directory: str, name: str):
+    """git worktree add <repo>/.worktrees/<name> -b <name>, kept out of the repo's own `git status`.
+    Returns (path, None) or (None, why)."""
+    from . import gitinfo
+
+    git = gitinfo.identify(directory)
+    if not git:
+        return None, f"not a git repository: {directory}"
+    repo = git["repo"]
+    path = os.path.join(repo, WORKTREES, name)
+    try:
+        r = subprocess.run(["git", "-C", repo, "worktree", "add", path, "-b", name], capture_output=True,
+                           text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except Exception as e:
+        return None, f"git worktree add failed: {e}"
+    if r.returncode != 0:
+        return None, f"git worktree add failed: {(r.stderr or r.stdout).strip()}"
+    exclude = os.path.join(repo, ".git", "info", "exclude")
+    try:
+        if os.path.isdir(os.path.dirname(exclude)):
+            text = open(exclude).read() if os.path.exists(exclude) else ""
+            if f"/{WORKTREES}/" not in text.split("\n"):
+                with open(exclude, "a") as f:
+                    f.write(("" if text.endswith("\n") or not text else "\n") + f"/{WORKTREES}/\n")
+    except OSError:
+        pass
+    return path, None
+
+
+def new_agent_window(directory: str, agent: str, worktree: str = ""):
+    """Start an agent in a new window of the "agents" tmux session (created if needed). Returns (ok, message).
+
+    worktree: give the agent its own git worktree with that name. Claude Code makes it itself (claude -w);
+    for Codex wherewasi runs git worktree add under <repo>/.worktrees/. wherewasi never removes them."""
     base = _tmux_base({})
     if not base:
         return False, "tmux is not installed (brew install tmux)"
@@ -240,9 +275,21 @@ def new_agent_window(directory: str, agent: str):
     if not os.path.isdir(directory):
         return False, f"no such folder: {directory}"
     name = os.path.basename(directory.rstrip("/")) or directory
+    run = agent
+    if worktree:
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", worktree) or worktree.startswith("-") or ".." in worktree:
+            return False, f"not a usable worktree name: {worktree!r}"
+        name = f"{name}·{worktree}"
+        if agent == "claude":
+            run = f"claude -w {shlex.quote(worktree)}"
+        else:
+            path, why = add_codex_worktree(directory, worktree)
+            if not path:
+                return False, why
+            directory = path
     shell = os.environ.get("SHELL") or "/bin/sh"
     # a login shell, so the agent finds its PATH; the window stays open as a shell when the agent exits
-    command = f"{shlex.quote(shell)} -lc {shlex.quote(f'{agent}; exec {shlex.quote(shell)} -l')}"
+    command = f"{shlex.quote(shell)} -lc {shlex.quote(f'{run}; exec {shlex.quote(shell)} -l')}"
     try:
         exists = _run(base + ["has-session", "-t", AGENTS_SESSION]).returncode == 0
         if exists:
