@@ -111,10 +111,28 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
-| `wwi watch` | Keep the inbox open in a spare pane. It refreshes every 2 s. |
+| `wwi watch` | The inbox as a live panel for a spare pane: arrows to pick, Enter to jump, space for the card, `i` for an idea. |
 | `wwi clear --older-than 1` | Forget old sessions. |
 
-When an agent needs you, a desktop notification tells you which project and what it's asking.
+When an agent needs you, a desktop notification tells you which project and what it's asking. On macOS,
+`brew install terminal-notifier` makes the notification clickable: clicking it takes you to the agent's
+terminal.
+
+### The panel
+
+`wwi watch` keeps the inbox open and live, in a tmux split or a spare window:
+
+```
+ wherewasi                                                    💡 3 ideas
+ ▶ 1  WAITING     3m  codex  oura            这半年有没有便血或黑便？
+   2  YOUR TURN   1m  claude stock_tracking  改完 TrendCheck.swift 的止盈计算
+   3  RUNNING    12s  claude blog            … 把 RSS 改成全文输出
+
+ ↑↓ select  ⏎ jump  space card  i idea  a all  q quit
+```
+
+`1`–`9` jump straight to that row. `i` files the idea under the selected session's project.
+`wwi watch --plain` just reprints `wwi ls` instead.
 
 ## How it works
 
@@ -178,6 +196,8 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 突然想到点什么时：在 Claude Code 里输入 `++ 想法`（中文输入法打出的 `＋＋` 也行），它会被记下来，不会发给
 agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类，并记下你当时在做什么。切回那个项目时，
 想法会显示在卡片上。用 `wwi ideas` 查看全部想法。
+
+`wwi watch` 是一个实时面板：上下键选择，回车跳到那个 agent 的终端，空格看卡片，`i` 记想法。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
 
 想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
 

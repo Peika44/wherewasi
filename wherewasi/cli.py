@@ -122,6 +122,9 @@ def _resolve(target):
     if target.isdigit() and 1 <= int(target) <= len(visible):
         return visible[int(target) - 1]
     for st, sess in rows:
+        if sess["key"] == target:
+            return st, sess
+    for st, sess in rows:
         if sess["key"].split(":", 1)[-1].startswith(target) or sess.get("project") == target:
             return st, sess
     return None, None
@@ -290,6 +293,15 @@ def cmd_ideas(args) -> int:
 
 
 def cmd_watch(args) -> int:
+    if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            from . import tui
+
+            return tui.run(args.interval, args.all)
+        except ImportError:  # no curses (Windows): fall back to the plain loop
+            pass
+        except KeyboardInterrupt:
+            return 0
     try:
         while True:
             print("\033[2J\033[H", end="")
@@ -378,9 +390,10 @@ def main(argv=None) -> int:
     s.add_argument("--project", "-p")
     s.set_defaults(func=cmd_ideas)
 
-    s = sub.add_parser("watch", help="keep the inbox open and refreshing")
+    s = sub.add_parser("watch", help="the inbox as a live panel: arrows to pick, Enter to jump, i for an idea")
     s.add_argument("-a", "--all", action="store_true")
     s.add_argument("-n", "--interval", type=float, default=2.0)
+    s.add_argument("--plain", action="store_true", help="just reprint `wwi ls` every few seconds")
     s.set_defaults(func=cmd_watch)
 
     for name, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):

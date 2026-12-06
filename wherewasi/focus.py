@@ -74,9 +74,13 @@ def capture(env=None, pid=None) -> dict:
 
 # ---------------------------------------------------------------- focus
 
+def search_path() -> str:
+    """PATH plus Homebrew's folders: the link handler and hooks may run with a bare PATH."""
+    return os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(_EXTRA_PATH)
+
+
 def _which(name: str):
-    path = os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(_EXTRA_PATH)
-    return shutil.which(name, path=path)
+    return shutil.which(name, path=search_path())
 
 
 def _run(cmd, timeout=5) -> subprocess.CompletedProcess:

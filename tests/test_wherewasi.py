@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wherewasi import cli, focus, hooks, install, store, summarize, text  # noqa: E402
+from wherewasi import cli, focus, hooks, install, notify, store, summarize, text, tui  # noqa: E402
 
 
 def write_transcript(path, entries):
@@ -306,6 +306,47 @@ class Go(Base):
             self.assertEqual(cli.main(["_open", focus.url_for("claude:g1")]), 0)
             self.assertEqual(cli.main(["_open", focus.url_for("claude:nope")]), 1)
         self.assertEqual(f.call_count, 2)
+
+
+class Notify(Base):
+    def _sent(self, links_installed):
+        if links_installed:
+            (store.home() / "links-installed").write_text("x")
+        with mock.patch.object(notify.sys, "platform", "darwin"), \
+                mock.patch.object(notify, "_terminal_notifier", return_value="/opt/homebrew/bin/terminal-notifier"), \
+                mock.patch.object(notify.subprocess, "Popen") as popen:
+            notify.send("oura · codex needs you", "-x 有没有便血？", "codex:aa")
+        return popen.call_args[0][0]
+
+    def test_click_opens_the_link(self):
+        cmd = self._sent(links_installed=True)
+        self.assertEqual(cmd[0], "/opt/homebrew/bin/terminal-notifier")
+        self.assertEqual(cmd[cmd.index("-open") + 1], focus.url_for("codex:aa"))
+        self.assertEqual(cmd[cmd.index("-group") + 1], "codex:aa")
+        self.assertFalse(cmd[cmd.index("-message") + 1].startswith("-"))
+
+    def test_click_runs_wwi_go_without_links(self):
+        cmd = self._sent(links_installed=False)
+        self.assertNotIn("-open", cmd)
+        self.assertTrue(cmd[cmd.index("-execute") + 1].endswith("go codex:aa"))
+
+
+class Panel(Base):
+    def test_move_follows_the_session_and_clamps(self):
+        rows = [("idle", {"key": "a"}), ("idle", {"key": "b"}), ("idle", {"key": "c"})]
+        self.assertEqual(tui.move(rows, "a", 1), "b")
+        self.assertEqual(tui.move(rows, "c", 1), "c")
+        self.assertEqual(tui.move(rows, "gone", -1), "a")
+        self.assertIsNone(tui.move([], None, 1))
+
+    def test_card_and_idea_for_selected_session(self):
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "aa", "cwd": "/p/oura",
+                                               "input-messages": ["加睡眠目标"], "last-assistant-message": "要不要先做？"})])
+        sess = store.get_session("codex:aa")
+        self.assertTrue(any("要你决定" in line for line in tui.card_lines(sess)))
+        idea = tui.save_idea("  周总结加咖啡因  ", sess)
+        self.assertEqual((idea["project"], idea["text"], idea["session"]), ("oura", "周总结加咖啡因", "codex:aa"))
+        self.assertIsNone(tui.save_idea("   ", sess))
 
 
 if __name__ == "__main__":
