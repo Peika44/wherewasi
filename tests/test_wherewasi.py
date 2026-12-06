@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from wherewasi import cli, focus, hooks, install, notify, store, summarize, text, tui  # noqa: E402
+from wherewasi import cli, focus, hooks, i18n, install, notify, store, summarize, text, tui  # noqa: E402
 
 
 def write_transcript(path, entries):
@@ -48,6 +48,7 @@ class Base(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": os.path.join(self.tmp.name, "claude"),
             "CODEX_HOME": os.path.join(self.tmp.name, "codex"),
             "NO_COLOR": "1",
+            "WWI_LANG": "en",
         })
         self.env.start()
         os.environ.pop("WWI_INTERNAL", None)
@@ -252,7 +253,7 @@ class Cli(Base):
         with redirect_stdout(io.StringIO()) as out:
             cli.main(["ls"])
         lines = out.getvalue().splitlines()
-        self.assertIn("WAITING", lines[1])
+        self.assertIn("NEEDS YOU", lines[1])
         self.assertIn("oura", lines[1])
         self.assertIn("RUNNING", lines[2])
         with redirect_stdout(io.StringIO()) as out:
@@ -266,6 +267,37 @@ class Cli(Base):
         with redirect_stdout(io.StringIO()):
             cli.main(["note", "回来先跑测试"])
         self.assertEqual(store.get_session("codex:n1")["note"], "回来先跑测试")
+
+    def test_one_name_per_status_in_the_ui_language(self):
+        self.assertEqual(i18n.status("needs_you"), "NEEDS YOU")
+        with mock.patch.dict(os.environ, {"WWI_LANG": "auto", "LC_ALL": "", "LC_MESSAGES": "", "LANG": "zh_CN.UTF-8"}):
+            self.assertEqual(i18n.status("needs_you"), "在等你")
+            self.assertEqual(i18n.phrase("idle"), "轮到你了")
+            store.save_config({"lang": "en"})
+            os.environ.pop("WWI_LANG")
+            self.assertEqual(i18n.status("working"), "RUNNING")  # the config file wins over the locale
+        for lang in ("en", "zh"):
+            self.assertEqual(set(i18n.UI[lang]), set(i18n.UI["en"]))
+            self.assertEqual(set(i18n.STATUS[lang]), {"needs_you", "idle", "working", "ended"})
+
+    def test_wrap(self):
+        self.assertEqual(text.wrap("The quick brown fox jumps", 10), ["The quick", "brown fox", "jumps"])
+        self.assertEqual(text.wrap("推到 main（782f0f6、ae9c03c）", 14), ["推到 main（", "782f0f6、", "ae9c03c）"])
+        self.assertEqual(text.wrap("abc def。ghi", 7), ["abc", "def。", "ghi"])  # 。 never starts a line
+        self.assertEqual(text.wrap("one two three four", 8, max_lines=2), ["one two", "three…"])
+        self.assertEqual(text.wrap("", 10), [])
+
+    def test_show_wraps_under_the_label(self):
+        cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "w1", "cwd": "/p/oura",
+                                               "input-messages": ["加睡眠目标、每周总结和肠胃记录" * 6],
+                                               "last-assistant-message": "done"})])
+        with mock.patch.object(cli.shutil, "get_terminal_size", return_value=os.terminal_size((50, 20))), \
+                redirect_stdout(io.StringIO()) as out:
+            cli.main(["show", "1"])
+        goal = [l for l in out.getvalue().splitlines()[3:] if l.strip()][:3]
+        self.assertTrue(goal[0].startswith("目标"))
+        self.assertTrue(goal[1].startswith(" " * 10) and goal[1].strip())
+        self.assertTrue(all(text.display_width(l) <= 50 for l in out.getvalue().splitlines()[2:]))
 
     def test_fit_handles_wide_chars(self):
         self.assertEqual(text.display_width(text.fit("睡眠目标睡眠目标", 9)), 9)
@@ -409,6 +441,19 @@ class SessionEnd(Base):
                              "source": "startup"})
         self.assertNotEqual(store.get_session("claude:old")["status"], "ended")
 
+    def test_a_session_no_claude_process_holds_is_ended(self):
+        self.prompt("gone", "/p/oura", {"tty": "/dev/ttys001"})
+        self.prompt("here", "/p/oura", {"tty": "/dev/ttys002"})
+        self.prompt("dead_pid", "/p/web", {"tty": "/dev/ttys003"})
+        self.assertIn("web", ls_output())  # no pid files yet: nothing is hidden on a guess
+        sessions = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "here"}))
+        (sessions / "2.json").write_text(json.dumps({"pid": 2 ** 22 + 12345, "sessionId": "dead_pid"}))
+        (sessions / "3.json").write_text("not json")
+        self.assertEqual([s["key"] for _, s in cli.inbox()], ["claude:here"])
+        self.assertIn("ENDED", ls_output("-a"))
+
     def test_same_terminal(self):
         self.assertTrue(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/a", "program": "x"}))
         self.assertFalse(hooks.same_terminal({"tty": "/dev/a"}, {"tty": "/dev/b"}))
@@ -537,7 +582,7 @@ class CursesPanel(Base):
         self.assertIn("web", lines[3])
         self.assertTrue(lines[4].startswith("─"))
         self.assertTrue(any("要你决定" in l for l in lines[5:]))
-        self.assertEqual(lines[23].strip(), tui.HELP)
+        self.assertEqual(lines[23].strip(), tui.help_line())
         # columns line up whatever the project name's width
         col = [text.display_width(l[: l.index("codex")]) for l in lines[2:4]]
         self.assertEqual(col[0], col[1])
@@ -547,7 +592,7 @@ class CursesPanel(Base):
         panel, scr = self.draw(24, 90)
         (st0, _), (st1, _) = panel.rows
         start = 2 + 4  # marker, then "NN  "
-        w0, w1 = start + len(cli.LABEL[st0]), start + len(cli.LABEL[st1])
+        w0, w1 = start + text.display_width(cli.status_label(st0)), start + text.display_width(cli.status_label(st1))
         self.assertEqual(scr.attrs(2, start, w0), {panel.sel_status[st0]})
         self.assertEqual(scr.attrs(3, start, w1), {panel.status[st1]})
         self.assertEqual(scr.attrs(2, 0, start) | scr.attrs(2, w0, 80), {panel.sel_attr})  # the rest: grey bar, no red
@@ -558,7 +603,7 @@ class CursesPanel(Base):
         panel, scr = self.draw(7, 60)
         self.assertIn("睡眠追踪", scr.line(2))
         self.assertIn("web", scr.line(3))
-        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.HELP, 59).strip())
+        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.help_line(), 59).strip())
         self.assertEqual(tui.layout(5, 2, 0), (2, 0, 0))
         self.assertEqual(tui.layout(4, 5, 4), (1, 4, 0))
         self.assertEqual(tui.layout(30, 2, 1, extra=1), (2, 0, 24))
@@ -713,6 +758,7 @@ class Phone(Base):
         codex_turn("aa", "/p/oura", ask)
 
     def test_minimal_says_only_who(self):
+        os.environ["WWI_LANG"] = "zh"
         self.turn()
         (req,) = self.sent()
         self.assertEqual(req.full_url, "https://ntfy.sh/wwi-test")
@@ -726,6 +772,7 @@ class Phone(Base):
 
     def test_full_sends_the_question(self):
         store.save_config({"ntfy_detail": "full", "ntfy_token": "tk_1", "ntfy_server": "https://push.example/"})
+        os.environ["WWI_LANG"] = "zh"
         self.turn()
         (req,) = self.sent()
         self.assertEqual(req.full_url, "https://push.example/wwi-test")

@@ -1,0 +1,68 @@
+"""The words wherewasi shows: one name per status everywhere (ls, show, watch, notifications), and the panel's text.
+
+The language is the config key `lang` (or WWI_LANG): en, zh, or auto (the default), which follows LC_ALL /
+LC_MESSAGES / LANG. Only wherewasi's own words follow it: a card is written, and labelled, in the language
+you use with the agent.
+"""
+from __future__ import annotations
+
+import os
+
+from . import store
+
+STATUS = {
+    "en": {"needs_you": "NEEDS YOU", "idle": "YOUR TURN", "working": "RUNNING", "ended": "ENDED"},
+    "zh": {"needs_you": "在等你", "idle": "轮到你", "working": "在跑", "ended": "已结束"},
+}
+
+# In a sentence: "oura · codex needs you".
+STATUS_PHRASE = {
+    "en": {"needs_you": "needs you", "idle": "your turn"},
+    "zh": {"needs_you": "在等你", "idle": "轮到你了"},
+}
+
+UI = {
+    "en": {
+        "waiting": "waiting on you", "running": "running", "ended": "ended",
+        "k_select": "select", "k_jump": "jump", "k_space": "space", "k_full": "full card", "k_idea": "idea",
+        "k_all": "all", "k_quit": "quit",
+        "idea_title": "💡 Idea", "idea_placeholder": "whatever it is", "idea_keys": "⏎ save · esc cancel",
+        "idea_saved": "💡 #{id} saved ({project})",
+        "empty": "No agent sessions yet. Use Claude Code or Codex and they show up here.",
+        "ago": "{ago} ago",
+    },
+    "zh": {
+        "waiting": "等你", "running": "在跑", "ended": "已结束",
+        "k_select": "选择", "k_jump": "跳过去", "k_space": "空格", "k_full": "卡片全屏", "k_idea": "记想法",
+        "k_all": "全部", "k_quit": "退出",
+        "idea_title": "💡 记想法", "idea_placeholder": "想到什么写什么", "idea_keys": "⏎ 保存 · esc 取消",
+        "idea_saved": "💡 #{id} 已记下（{project}）",
+        "empty": "还没有 agent 会话。用 Claude Code 或 Codex，它们会出现在这里。",
+        "ago": "{ago}前",
+    },
+}
+
+
+def lang() -> str:
+    want = (store.load_config().get("lang") or "auto").lower()
+    if want in UI:
+        return want
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(var)
+        if value:
+            return "zh" if value.lower().startswith("zh") else "en"
+    return "en"
+
+
+def status(st: str) -> str:
+    return STATUS[lang()].get(st, st)
+
+
+def phrase(st: str) -> str:
+    table = STATUS_PHRASE[lang()]
+    return table.get(st, table["idle"])
+
+
+def t(key: str, **kw) -> str:
+    s = UI[lang()][key]
+    return s.format(**kw) if kw else s

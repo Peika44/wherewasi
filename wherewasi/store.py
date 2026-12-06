@@ -174,13 +174,14 @@ def log_error(where: str) -> None:
 def load_config() -> dict:
     cfg = {"summarizer": "auto", "notify": "all", "model": "claude-haiku-5-5", "idea_prefix": "++", "links": "auto",
            "notify_backends": ["desktop"], "ntfy_server": "https://ntfy.sh", "ntfy_topic": "", "ntfy_token": "",
-           "ntfy_detail": "minimal"}
+           "ntfy_detail": "minimal", "lang": "auto"}
     cfg.update(_config_file())
     env = {
         "summarizer": os.environ.get("WWI_SUMMARIZER"),
         "notify": os.environ.get("WWI_NOTIFY"),
         "model": os.environ.get("WWI_MODEL"),
         "links": os.environ.get("WWI_LINKS"),
+        "lang": os.environ.get("WWI_LANG"),
     }
     cfg.update({k: v for k, v in env.items() if v})
     return cfg

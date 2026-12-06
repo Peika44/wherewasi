@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
 import time
+from pathlib import Path
 
 from . import __version__, focus, hooks, install, store
-from .text import display_width, fit, has_cjk, strip_wrappers, trunc
+from .i18n import status as status_label
+from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
-LABEL = {"needs_you": "WAITING", "idle": "YOUR TURN", "working": "RUNNING", "ended": "ENDED"}
 COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2"}
 
 
@@ -38,12 +40,40 @@ def ago(ts) -> str:
     return f"{s // 86400}d"
 
 
-def live_status(sess: dict) -> str:
+def live_claude_sessions():
+    """The session ids running Claude Code processes hold right now, from ~/.claude/sessions/<pid>.json.
+
+    None when that can't be told (no such files: an older Claude Code, or none running), so nothing is hidden
+    on a guess. A terminal closed or a crash never sends SessionEnd; this is what catches those."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "sessions"
+    live, seen = set(), False
+    for p in base.glob("*.json"):
+        try:
+            data = json.loads(p.read_text("utf-8"))
+            pid, sid = int(data["pid"]), data["sessionId"]
+        except Exception:
+            continue
+        seen = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        live.add(sid)
+    return live if seen else None
+
+
+def live_status(sess: dict, live_claude=None) -> str:
     """Hooks can't see every resume (e.g. you approved a permission or typed into Codex).
-    If the agent's log moved after it stopped, it is running again."""
+    If the agent's log moved after it stopped, it is running again.
+    live_claude: the ids from live_claude_sessions(); a Claude session no process holds is over."""
     status = sess.get("status", "idle")
     if status == "ended":
         return status
+    if (live_claude is not None and sess.get("agent") == "claude" and sess.get("session_id")
+            and sess["session_id"] not in live_claude):
+        return "ended"
     since = sess.get("status_since") or 0
     watch = None
     if sess.get("agent") == "codex":
@@ -61,8 +91,9 @@ def live_status(sess: dict) -> str:
 
 def inbox(show_all: bool = False):
     rows = []
+    live_claude = live_claude_sessions()
     for sess in store.load_sessions().values():
-        st = live_status(sess)
+        st = live_status(sess, live_claude)
         if not show_all and st == "ended":
             continue
         if not show_all and st == "idle" and time.time() - sess.get("updated", 0) > 86400:
@@ -115,11 +146,11 @@ def cmd_ls(args) -> int:
     rest = max(20, width - display_width(head) + 4)
     links = focus.links_enabled()
     for i, (st, sess) in enumerate(rows, 1):
-        label = _color(f"{LABEL.get(st, st):<10}", COLOR.get(st, "0"))
+        word = _color(fit(status_label(st), 10), COLOR.get(st, "0"))
         project = fit(sess.get("project", "?"), proj_w)
         if links and sess.get("term"):
             project = focus.hyperlink(project, focus.url_for(sess["key"]))
-        print(f"{i:>2}  {label}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
+        print(f"{i:>2}  {word}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
               f"{project} {fit(next_line(st, sess), rest).rstrip()}")
     print()
     if idea_hint:
@@ -181,25 +212,31 @@ def cmd_show(args) -> int:
         return 1
     v = card_view(st, sess)
     L = v["labels"]
-    title = _color(f"{v['project']} · {v['agent']} · {LABEL.get(st, st)} ({v['ago']})", COLOR.get(st, "1"))
+    title = _color(f"{v['project']} · {v['agent']} · {status_label(st)} ({v['ago']})", COLOR.get(st, "1"))
     if focus.links_enabled() and sess.get("term"):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
     print(_dim(v["cwd"]))
     print()
     pad = 10 if v["zh"] else 13
+    width = max(40, min(shutil.get_terminal_size((100, 20)).columns, 110))
 
-    def row(label, value):
-        if value:
-            print(f"{fit(label, pad)}{value}")
+    def row(label, value, max_lines=0, after=""):
+        """label, then the value wrapped under itself (never back to column 0)."""
+        for n, line in enumerate(wrap(value, width - pad, max_lines)):
+            print(f"{fit(label if n == 0 else '', pad)}{line}")
+        if after:
+            print(f"{' ' * pad}{after}")
 
-    for _, label, value in v["rows"]:
-        row(label, value)
-    row(L["decide"], v["decide"])
+    for key, label, value in v["rows"]:
+        row(label, value, max_lines=2 if key == "asked" else 0)  # what you said last can be a whole paste
+    if v["decide"]:
+        row(L["decide"], v["decide"])
     for i, opt in enumerate(v["options"], 1):
-        print(f"{' ' * pad}  {i}) {opt}")
+        for n, line in enumerate(wrap(opt, width - pad - 5)):
+            print(f"{' ' * pad}  {f'{i})' if n == 0 else '  '} {line}")
     if v["note"]:
-        row(L["note"], f"{v['note']}  {_dim('(' + v['note_ago'] + ' ago)')}")
+        row(L["note"], v["note"], after=_dim(f"({v['note_ago']} ago)"))
     if v["ideas"]:
         print()
         print(f"💡 {L['ideas']}")
