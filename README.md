@@ -120,6 +120,8 @@ wwi install          # adds hooks to ~/.claude/settings.json and ~/.codex/config
                      # and registers wwi:// links (~/Applications/wherewasi.app on macOS)
 ```
 
+Step-by-step setup in Chinese, including the task panel, autostart and phone access: [docs/SETUP_CN.md](docs/SETUP_CN.md).
+
 Restart any agents that are already running so they load the hooks. To remove the hooks, run `wwi uninstall`.
 If you installed an earlier version, run `wwi install` again: it adds the SessionStart and SessionEnd hooks that
 take finished sessions out of the inbox (`wwi ls -a` or `a` in `wwi watch` still shows them).
@@ -256,6 +258,8 @@ be safely assigned to a project card. `wwi ideas -p NAME` remains a name-based s
 - [ ] An optional triage agent that ranks what to look at next. It never answers for you.
 
 ## 中文说明
+
+从零安装（含任务面板、开机自启、手机访问）请看 [中文部署指南](docs/SETUP_CN.md)。
 
 同时开好几个 coding agent 时，切到一个就容易忘了另一个，切回去还要想半天。wherewasi 用 Claude Code
 和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"（默认本地规则，可主动启用模型摘要）：目标、刚做完什么、
