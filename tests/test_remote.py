@@ -116,6 +116,23 @@ class Remote(unittest.TestCase):
         self.assertEqual(sid,'abc');self.assertEqual(reply,'需要授权');self.assertTrue(err)
         self.assertEqual(remote.parse_event('codex',dict(type='item.completed',item=dict(type='command_execution',text='secret')))[1],'')
 
+    def test_failed_agent_says_why_from_stderr(self):
+        tid = self.create()['task']
+        remote.worker(tid, self.fake("import sys; sys.stdin.read(); sys.stderr.write(\"Error: option '--permission-mode <mode>' argument 'manual' is invalid.\\n\"); sys.exit(1)"))
+        row = self.row(tid)
+        self.assertEqual(row['state'], 'failed')
+        self.assertIn("argument 'manual' is invalid", row['error'])
+
+    def test_claude_ask_mode_follows_the_installed_cli(self):
+        for help_text, mode in (('choices: "acceptEdits", "auto", "bypassPermissions", "manual", "plan"', 'manual'),
+                                ('choices: "acceptEdits", "bypassPermissions", "default", "plan"', 'default'),
+                                ('', 'default')):
+            with patch.object(remote, '_ASK_MODE', None), \
+                    patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, help_text, '')):
+                argv = remote.agent_argv({'agent': 'claude', 'session': ''})
+            self.assertEqual(argv[argv.index('--permission-mode') + 1], mode)
+            self.assertNotIn('bypassPermissions', argv)
+
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
             with self.assertRaises(ValueError):remote.submit(value)

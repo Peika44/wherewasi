@@ -169,10 +169,32 @@ def agent_argv(task):
         if task['session']:
             args += ['resume', task['session']]
         return args + ['--json', '-']
-    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'manual']
+    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', claude_ask_mode()]
     if task['session']:
         args += ['--resume', task['session']]
     return args
+
+
+_ASK_MODE = None
+
+
+def claude_ask_mode():
+    """The mode in which Claude asks before acting: 'manual' in Claude Code 2.x, 'default' before it
+    (1.x rejects 'manual' and exits at once). Never a mode that approves anything on its own."""
+    global _ASK_MODE
+    if _ASK_MODE is None:
+        try:
+            out = subprocess.run(['claude', '--help'], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ''
+        _ASK_MODE = 'manual' if '"manual"' in out else 'default'
+    return _ASK_MODE
+
+
+def stderr_tail(data: bytes, limit=300) -> str:
+    """The end of what the agent printed to stderr, one line, for the task's error: why it stopped."""
+    text = ' '.join(data.decode('utf-8', 'replace').split())
+    return ('…' + text[-limit:]) if len(text) > limit else text
 
 
 def parse_event(agent, event):
@@ -243,7 +265,7 @@ def _worker(tid, argv_factory, project_lock):
         try:
             # Child inherits the lock: a surviving orphan blocks another writer in this project.
             process = subprocess.Popen(argv_factory(task), cwd=task['path'], stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True, pass_fds=(lock.fileno(), project_lock.fileno()))
             def read_output():
                 nonlocal reply, error, sid
@@ -269,8 +291,16 @@ def _worker(tid, argv_factory, project_lock):
                         reply = text if len(text) <= 3000 else text[:1500] + '\n…\n' + text[-1500:]
                     if failure:
                         error = failure
+            err = bytearray()
+
+            def read_errors():  # drained so the agent never blocks on a full pipe; only the end is kept
+                for chunk in iter(lambda: process.stderr.read(4096), b''):
+                    err.extend(chunk)
+                    del err[:-4096]
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
+            err_reader = threading.Thread(target=read_errors, daemon=True)
+            err_reader.start()
             process.stdin.write(command['prompt'].encode())
             process.stdin.close()
             while process.poll() is None:
@@ -291,8 +321,12 @@ def _worker(tid, argv_factory, project_lock):
                 uncertain = True
             else:
                 process.stdout.close()
+            err_reader.join(timeout=2)
+            if not err_reader.is_alive():
+                process.stderr.close()
             if process.returncode and not cancelled:
-                error = error or 'Agent 未正常结束，请在本机检查登录、权限及 CLI 版本'
+                why = stderr_tail(bytes(err))
+                error = error or ('Agent 未正常结束' + (f'：{why}' if why else '，请在本机检查登录、权限及 CLI 版本'))
             if not cancelled and (not sid or not reply):
                 error = error or '没有收到可恢复的会话及回复，请在本机检查'
         except Exception as exc:
