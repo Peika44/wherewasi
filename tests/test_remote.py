@@ -183,6 +183,29 @@ class Remote(unittest.TestCase):
         self.assertEqual(limits['codex']['secondary']['window_minutes'], 10080)
         self.assertEqual({k for k in limits['claude'] if k != 'at'}, {'status', 'resetsAt', 'rateLimitType'})  # known fields only
 
+    def test_agent_is_told_which_machine_it_is_on(self):
+        tid = self.create()['task']
+        with patch.object(remote.socket, 'gethostname', return_value='Test-mini.local'), \
+                patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '100.1.2.3\n', '')):
+            remote.worker(tid, self.fake("import sys,json; p=sys.stdin.read(); print(json.dumps({'type':'thread.started','thread_id':'s'})); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':p}}))"))
+        reply = self.row(tid)['reply']
+        self.assertTrue(reply.startswith('[wherewasi 面板]'))
+        self.assertIn('Test-mini.local / 100.1.2.3', reply)
+        self.assertTrue(reply.endswith('检查布局'))  # the prompt itself follows, unchanged
+        self.assertEqual(self.row(tid)['title'], '检查布局')  # and the task title doesn't carry the note
+
+    def test_codex_usage_limit_refusal_wins_over_old_numbers(self):
+        limit = "You've hit your usage limit. Upgrade to Pro, or try again at Dec 7th, 2026 12:18 AM."
+        remote.parse_event('codex', {'type': 'error', 'message': limit})
+        status = remote.snapshot()['limits']['codex']
+        self.assertTrue(status['blocked']); self.assertEqual(status['until'], 'Dec 7th, 2026 12:18 AM')
+
+    def test_codex_failure_says_why(self):
+        limit = "You've hit your usage limit. Try again at Dec 7th, 2026 12:18 AM."
+        self.assertIn('Dec 7th', remote.parse_event('codex', {'type': 'error', 'message': limit})[2])
+        self.assertIn('usage limit', remote.parse_event('codex', {'type': 'turn.failed', 'error': {'message': limit}})[2])
+        self.assertTrue(remote.parse_event('codex', {'type': 'turn.failed'})[2])  # no message: the generic one
+
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
             with self.assertRaises(ValueError):remote.submit(value)
