@@ -213,7 +213,7 @@ def snapshot():
     watched = [{k: s[k] for k in ('id', 'title', 'project', 'agent', 'status', 'time', 'progress', 'reply', 'action')}
                for s in local_snapshot()['cards']]
     return {'projects': projects, 'canCreateProjects': can_create, 'tasks': tasks, 'watched': watched,
-            'limits': {'claude': claude_limit(), 'codex': codex_limit()},
+            'limits': {'claude': claude_limit(), 'codex': codex_status()},
             'commands': commands, 'time': time.time()}
 
 
@@ -250,6 +250,15 @@ def claude_limit():
         return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def save_codex_block(message):
+    """Codex refused a turn for its usage limit. Its logs then get no new numbers, so remember this instead:
+    when it said it resets ("try again at …"), as it said it."""
+    found = re.search(r'try again (?:at|in) ([^.]{3,60})', message, re.I)
+    tmp = root() / 'codex-block.json.tmp'
+    tmp.write_text(json.dumps({'until': found.group(1).strip() if found else '', 'at': time.time()}))
+    os.replace(tmp, root() / 'codex-block.json')
 
 
 def codex_limit():
@@ -289,6 +298,18 @@ def codex_limit():
     return None
 
 
+def codex_status():
+    """The latest of: the numbers in Codex's logs, or a refusal for its usage limit seen by a task here."""
+    limit = codex_limit()
+    try:
+        block = json.loads((root() / 'codex-block.json').read_text())
+    except (OSError, ValueError):
+        block = None
+    if isinstance(block, dict) and (not limit or block.get('at', 0) > limit.get('at', 0)):
+        return {'blocked': True, 'until': str(block.get('until', ''))[:60], 'at': block.get('at', 0)}
+    return limit
+
+
 def where_note():
     """Said before every prompt: which machine the agent is on. A project's notes often say "edit on the laptop,
     build on the mini"; an agent started here then ssh-es into the very machine it runs on."""
@@ -325,6 +346,8 @@ def parse_event(agent, event):
             detail = event.get('message') if event.get('type') == 'error' else (event.get('error') or {}).get('message')
             detail = ' '.join(detail.split())[:300] if isinstance(detail, str) else ''
             error = f'Codex 报告失败：{detail}' if detail else 'Agent 报告执行失败，请在本机检查会话'
+            if 'usage limit' in detail.lower():
+                save_codex_block(detail)
     else:
         sid = event.get('session_id', '')
         if event.get('type') == 'result':

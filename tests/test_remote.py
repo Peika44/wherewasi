@@ -194,6 +194,12 @@ class Remote(unittest.TestCase):
         self.assertTrue(reply.endswith('检查布局'))  # the prompt itself follows, unchanged
         self.assertEqual(self.row(tid)['title'], '检查布局')  # and the task title doesn't carry the note
 
+    def test_codex_usage_limit_refusal_wins_over_old_numbers(self):
+        limit = "You've hit your usage limit. Upgrade to Pro, or try again at Dec 7th, 2026 12:18 AM."
+        remote.parse_event('codex', {'type': 'error', 'message': limit})
+        status = remote.snapshot()['limits']['codex']
+        self.assertTrue(status['blocked']); self.assertEqual(status['until'], 'Dec 7th, 2026 12:18 AM')
+
     def test_codex_failure_says_why(self):
         limit = "You've hit your usage limit. Try again at Dec 7th, 2026 12:18 AM."
         self.assertIn('Dec 7th', remote.parse_event('codex', {'type': 'error', 'message': limit})[2])

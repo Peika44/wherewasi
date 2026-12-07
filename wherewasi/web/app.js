@@ -23,6 +23,7 @@ function card(task,watched=false){
 }
 function render(){
  const tasks=data.tasks;
+ $('limits').replaceChildren(...[['Claude','claude'],['Codex','codex']].map(([name,agent])=>{const e=node('span');e.append(node('strong',name),document.createTextNode(' '+limitText(agent)));return e;}));
  $('stats').replaceChildren(...[['需要你',tasks.filter(t=>t.state==='needs_you').length],['进行中',tasks.filter(t=>['running','queued','stopping'].includes(t.state)).length],['任务',tasks.length]].map(([label,count])=>{const e=node('span');e.append(node('strong',String(count)),document.createTextNode(label));return e;}));
  const visible=tasks.filter(t=>filter==='all'||(filter==='running'?['running','queued','stopping'].includes(t.state):filter==='idle'?['idle','failed','uncertain','stopped'].includes(t.state):t.state===filter));
  const order={needs_you:0,failed:1,uncertain:1,idle:2,running:3,queued:3,stopping:3,stopped:4};visible.sort((a,b)=>order[a.state]-order[b.state]);
@@ -74,13 +75,13 @@ function lock(){remember('');token='';data=null;selected=null;retry=null;$('logi
 $('logout').onclick=lock;
 // What the agent last reported about its rate limit: the last known value, never a live reading.
 const clock=ts=>new Date(ts*1000).toLocaleString('zh-CN',{weekday:'short',hour:'2-digit',minute:'2-digit'});
-function windowText(w,name){if(!w)return '';const reset=w.resets_at&&w.resets_at*1000>Date.now()?`，${clock(w.resets_at)} 重置`:'（已重置）';return `${name}已用 ${Math.round(w.used_percent)}%${reset}`;}
-function limitText(agent){const l=(data&&data.limits||{})[agent];if(!l)return agent==='claude'?'还没有 Claude 的用量记录；跑一次任务后会显示。':'这台电脑上还没有 Codex 的用量记录。';
- if(agent==='codex')return [windowText(l.primary,'5 小时额度'),windowText(l.secondary,'本周额度')].filter(Boolean).join(' · ')+` · 数据来自 ${ago(l.at)}`;
+function windowText(w,name){if(!w)return '';const gone=!(w.resets_at&&w.resets_at*1000>Date.now());return gone?`${name}已重置`:`${name}剩余 ${Math.max(0,Math.round(100-w.used_percent))}%（${clock(w.resets_at)} 重置）`;}
+function limitText(agent){const l=(data&&data.limits||{})[agent];if(!l)return agent==='claude'?'还没有用量记录，跑一次任务后显示':'还没有用量记录';
+ if(agent==='codex'){if(l.blocked)return `已达上限${l.until?'，'+l.until+' 恢复':''} · ${ago(l.at)}`;return [windowText(l.primary,'5 小时'),windowText(l.secondary,'本周')].filter(Boolean).join(' · ')+` · 数据来自 ${ago(l.at)}`;}
  const word={allowed:'额度正常',allowed_warning:'接近上限',rejected:'已达上限'}[l.status]||l.status||'状态未知';
- const used=typeof l.utilization==='number'?` · 已用 ${Math.round(l.utilization<=1?l.utilization*100:l.utilization)}%`:'';
+ const left=typeof l.utilization==='number'?` · 剩余 ${Math.max(0,Math.round(100-(l.utilization<=1?l.utilization*100:l.utilization)))}%`:'';
  const reset=l.resetsAt&&l.resetsAt*1000>Date.now()?` · ${clock(l.resetsAt)} 重置`:'';
- return `${word}${used}${reset} · 数据来自 ${ago(l.at)}`;}
+ return `${word}${left}${reset} · 数据来自 ${ago(l.at)}`;}
 function showLimit(){$('limit').textContent=limitText($('agent').value);}
 $('agent').onchange=showLimit;
 function fillProjects(pick){$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));if(pick)$('project').value=pick;}
