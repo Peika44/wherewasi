@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime
 import fcntl
 import hashlib
 import hmac
 import re
 import json
+import math
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import signal
 import sqlite3
@@ -261,6 +264,30 @@ def save_codex_block(message):
     os.replace(tmp, root() / 'codex-block.json')
 
 
+def codex_windows(limits, used='used_percent', minutes='window_minutes', resets='resets_at'):
+    """The 5-hour (primary) and weekly (secondary) windows, only these numbers. A window without a usable
+    used % is dropped: never shown as "100% left"."""
+    windows = {}
+    if not isinstance(limits, dict):
+        return windows
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    for name in ('primary', 'secondary'):
+        w = limits.get(name)
+        if isinstance(w, dict) and number(w.get(used)) and w[used] <= 100:
+            windows[name] = {key: w[src] for key, src in (('used_percent', used), ('window_minutes', minutes),
+                                                          ('resets_at', resets)) if number(w.get(src))}
+    return windows
+
+
+def event_time(event, fallback):
+    """When Codex wrote this line (its ISO timestamp), not when the log file last changed."""
+    stamp = event.get('timestamp') if isinstance(event, dict) else None
+    if isinstance(stamp, str):
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+    return fallback
+
+
 def codex_limit():
     """The latest rate_limits Codex wrote into a session log on this machine (5-hour and weekly windows, % used).
     Reads only the tail of the newest few logs; None if there is none."""
@@ -269,6 +296,7 @@ def codex_limit():
         logs = sorted(base.glob('*/*/*/*.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True)[:5]
     except OSError:
         return None
+    latest = None
     for log in logs:
         try:
             with open(log, 'rb') as f:
@@ -284,28 +312,120 @@ def codex_limit():
             except ValueError:
                 continue
             payload = event.get('payload') if isinstance(event, dict) else None
-            limits = payload.get('rate_limits') if isinstance(payload, dict) else None
-            if not isinstance(limits, dict) or not (limits.get('primary') or limits.get('secondary')):
-                continue
-            windows = {}
-            for name in ('primary', 'secondary'):
-                w = limits.get(name)
-                if isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float)):
-                    windows[name] = {k: w.get(k) for k in ('used_percent', 'window_minutes', 'resets_at')
-                                     if isinstance(w.get(k), (int, float))}
+            windows = codex_windows(payload.get('rate_limits') if isinstance(payload, dict) else None)
             if windows:
-                return dict(windows, at=log.stat().st_mtime)
-    return None
+                with contextlib.suppress(OSError):
+                    at = event_time(event, log.stat().st_mtime)
+                    if not latest or at > latest['at']:
+                        latest = dict(windows, at=at)
+                break  # this log's newest numbers; another session may have newer ones
+    return latest
+
+
+CODEX_APP_SERVER = ['codex', 'app-server']  # tests replace this; None turns the live reading off
+CODEX_LIVE_TIMEOUT = 15  # seconds
+_codex_live_lock = threading.Lock()
+_codex_live_started = 0.0
+_codex_live_thread = None
+
+
+def read_codex_live(timeout=None):
+    """Ask this machine's Codex for its current limits (app-server `account/rateLimits/read`: a read, it spends
+    nothing). Same shape as codex_limit(), `at` = now. None if Codex isn't there, isn't signed in, or is slow."""
+    if not CODEX_APP_SERVER:
+        return None
+    deadline = time.monotonic() + (timeout or CODEX_LIVE_TIMEOUT)
+    try:
+        process = subprocess.Popen(CODEX_APP_SERVER, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    pending = b''
+
+    def send(message):  # stdin stays open: app-server quits on EOF before it answers
+        process.stdin.write(json.dumps(message).encode() + b'\n')
+        process.stdin.flush()
+
+    def reply(want):
+        """The answer to request `want`, read against the deadline (never a blocking read)."""
+        nonlocal pending
+        while True:
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                with contextlib.suppress(ValueError):
+                    message = json.loads(line)
+                    if isinstance(message, dict) and message.get('id') == want:
+                        return message
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
+                return None
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                return None
+            pending += chunk
+
+    try:
+        send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+              'params': {'clientInfo': {'name': 'wherewasi', 'version': '0'}}})
+        hello = reply(1)
+        if not hello or 'result' not in hello:
+            return None
+        send({'jsonrpc': '2.0', 'method': 'initialized'})
+        send({'jsonrpc': '2.0', 'id': 2, 'method': 'account/rateLimits/read'})
+        answer = reply(2)
+        result = answer.get('result') if answer else None
+        windows = codex_windows(result.get('rateLimits') if isinstance(result, dict) else None,
+                                'usedPercent', 'windowDurationMins', 'resetsAt')
+        return dict(windows, at=time.time()) if windows else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):  # the whole group: a wrapper's children too
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            process.wait(timeout=5)
+        for pipe in (process.stdin, process.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
+def refresh_codex_live(every=60):
+    """At most once a minute, in the background: /api/snapshot never waits for Codex. Kept in codex-live.json."""
+    global _codex_live_started, _codex_live_thread
+    with _codex_live_lock:
+        if not CODEX_APP_SERVER or (_codex_live_started and time.monotonic() - _codex_live_started < every):
+            return None
+        _codex_live_started = time.monotonic()
+
+    def run():
+        live = read_codex_live()
+        if live:
+            tmp = root() / 'codex-live.json.tmp'
+            tmp.write_text(json.dumps(live))
+            os.replace(tmp, root() / 'codex-live.json')
+    thread = _codex_live_thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
 
 def codex_status():
-    """The latest of: the numbers in Codex's logs, or a refusal for its usage limit seen by a task here."""
+    """The latest of: Codex's live reading, the numbers in its logs, or a refusal for its usage limit seen by a
+    task here."""
+    refresh_codex_live()
     limit = codex_limit()
+    try:
+        live = json.loads((root() / 'codex-live.json').read_text())
+    except (OSError, ValueError):
+        live = None
+    finite = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(live, dict) and codex_windows(live) and finite(live.get('at')) \
+            and (not limit or live['at'] > limit['at']):
+        limit = dict(codex_windows(live), at=live['at'])
     try:
         block = json.loads((root() / 'codex-block.json').read_text())
     except (OSError, ValueError):
         block = None
-    if isinstance(block, dict) and (not limit or block.get('at', 0) > limit.get('at', 0)):
+    if isinstance(block, dict) and finite(block.get('at')) and (not limit or block['at'] > limit['at']):
         return {'blocked': True, 'until': str(block.get('until', ''))[:60], 'at': block.get('at', 0)}
     return limit
 
