@@ -134,6 +134,32 @@ class Remote(unittest.TestCase):
             self.assertEqual(argv[argv.index('--permission-mode') + 1], mode)
             self.assertNotIn('bypassPermissions', argv)
 
+    def test_new_projects_only_under_the_local_root(self):
+        with self.assertRaises(ValueError):  # off until set on this machine
+            remote.create_project('app')
+        self.assertFalse(remote.snapshot()['canCreateProjects'])
+        base = self.path / 'Developer'
+        base.mkdir()
+        with self.assertRaises(ValueError):
+            remote.set_project_root(Path.home())
+        remote.set_project_root(base)
+        snap = remote.snapshot()
+        self.assertTrue(snap['canCreateProjects'])
+        self.assertNotIn(str(base), json.dumps(snap))  # the browser never learns the path
+        pid = remote.create_project('my-app_2')
+        self.assertTrue((base / 'my-app_2' / '.git').is_dir())
+        self.assertIn({'id': pid, 'name': 'my-app_2'}, remote.snapshot()['projects'])
+        self.assertEqual(remote.create_project('my-app_2'), pid)  # a retried request
+        for bad in ('../x', 'a/b', '.hidden', '-x', '', 'x' * 65, '中文', 'a b', None):
+            with self.assertRaises(ValueError):
+                remote.create_project(bad)
+        (base / 'existing').mkdir()
+        with self.assertRaises(remote.Conflict):  # never adopts a folder it didn't make
+            remote.create_project('existing')
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ['existing', 'my-app_2'])
+        remote.set_project_root(None)
+        self.assertFalse(remote.snapshot()['canCreateProjects'])
+
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
             with self.assertRaises(ValueError):remote.submit(value)
@@ -153,6 +179,8 @@ class Remote(unittest.TestCase):
         self.assertEqual(request('GET','/api/snapshot',dict(auth,Origin='https://evil.test'))[0],403)
         self.assertEqual(request('GET','/',{'Host':'evil.test'})[0],403)
         self.assertEqual(request('POST','/api/command',auth,'[]')[0],400)
+        self.assertEqual(request('POST','/api/project',{},json.dumps({'name':'x'}))[0],401)
+        self.assertEqual(request('POST','/api/project',auth,json.dumps({'name':'x'}))[0],400)  # off: no root set here
         payload=dict(kind='create',project=self.project,agent='codex',prompt='测试',requestId='a'*32)
         self.assertEqual(request('POST','/api/command',auth,json.dumps(payload))[0],200)
         snapshot=json.loads(request('GET','/api/snapshot',auth)[1])

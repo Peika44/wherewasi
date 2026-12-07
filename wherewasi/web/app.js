@@ -72,7 +72,13 @@ async function unlock(t){token=t;try{data=await api('/api/snapshot');lastOK=Date
 $('loginForm').onsubmit=e=>{e.preventDefault();unlock($('token').value.trim());};
 function lock(){remember('');token='';data=null;selected=null;retry=null;$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
 $('logout').onclick=lock;
-$('new').onclick=()=>{if(!data.projects.length){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));$('create').showModal();};
+function fillProjects(pick){$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));if(pick)$('project').value=pick;}
+$('new').onclick=()=>{if(!data.projects.length&&!data.canCreateProjects){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}fillProjects();$('newProjectToggle').hidden=!data.canCreateProjects;$('newProject').hidden=!(data.canCreateProjects&&!data.projects.length);$('create').showModal();};
+$('newProjectToggle').onclick=()=>{$('newProject').hidden=!$('newProject').hidden;if(!$('newProject').hidden)$('newProjectName').focus();};
+$('makeProject').onclick=async()=>{const input=$('newProjectName');if(!input.reportValidity()||!input.value)return;
+ $('makeProject').disabled=true;
+ try{const result=await api('/api/project',{name:input.value});data=await api('/api/snapshot');lastOK=Date.now();render();fillProjects(result.project);input.value='';$('newProject').hidden=true;$('projectError').textContent='';}
+ catch(e){$('projectError').textContent=e.message;}finally{$('makeProject').disabled=false;}};  // the page's own error bar sits under the modal
 $('createForm').onsubmit=async e=>{e.preventDefault();const result=await send({kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value});if(result){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
 $('sendForm').onsubmit=async e=>{e.preventDefault();const task=data.tasks.find(t=>t.id===selected.id);const result=await send({kind:'send',task:task.id,version:task.version,prompt:$('followup').value});if(result)$('followup').value='';};
 $('stop').onclick=async()=>{const task=data.tasks.find(t=>t.id===selected.id);await send({kind:'stop',task:task.id,version:task.version});};
