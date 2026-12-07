@@ -266,9 +266,24 @@ def parse_event(agent, event):
         sid = event.get('session_id', '')
         if event.get('type') == 'result':
             reply = event.get('result', '')
-            if event.get('is_error') or event.get('permission_denials'):
-                error = '本轮失败或权限被拒绝，请在本机检查；面板不会自动批准权限'
+            if event.get('is_error'):
+                error = '本轮失败，请在本机检查'
     return (sid if isinstance(sid, str) else '', reply if isinstance(reply, str) else '', error)
+
+
+def denial_note(event):
+    """A turn can finish with a reply although some tool calls were refused (nobody is there to approve
+    them). That is not a failure: say which tools, and keep the task open for the next prompt."""
+    denials = event.get('permission_denials') if isinstance(event, dict) and event.get('type') == 'result' else None
+    if not denials or not isinstance(denials, list):
+        return ''
+    names = []
+    for d in denials:
+        name = d.get('tool_name') if isinstance(d, dict) else None
+        if isinstance(name, str) and name and name not in names:
+            names.append(name[:40])
+    which = '、'.join(names[:5]) if names else '部分操作'
+    return f'{which} 需要授权，已被拒绝（面板不会自动批准）；回复照常保存，可继续对话或在本机处理'
 
 
 @contextlib.contextmanager
@@ -310,7 +325,7 @@ def _worker(tid, argv_factory, project_lock):
             command = dict(command)
             c.execute("UPDATE tasks SET state='running',updated=?,version=version+1 WHERE id=?", (time.time(), tid))
             c.execute("UPDATE commands SET state='running' WHERE id=?", (command['id'],))
-        reply, error, sid = '', '', task['session'] or ''
+        reply, error, note, sid = '', '', '', task['session'] or ''
         process = None
         cancelled = False
         uncertain = False
@@ -320,7 +335,7 @@ def _worker(tid, argv_factory, project_lock):
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True, pass_fds=(lock.fileno(), project_lock.fileno()))
             def read_output():
-                nonlocal reply, error, sid
+                nonlocal reply, error, note, sid
                 while True:
                     line = process.stdout.readline(256 * 1024 + 1)
                     if not line:
@@ -343,6 +358,8 @@ def _worker(tid, argv_factory, project_lock):
                         reply = text if len(text) <= 3000 else text[:1500] + '\n…\n' + text[-1500:]
                     if failure:
                         error = failure
+                    if task['agent'] == 'claude':
+                        note = denial_note(event) or note
             err = bytearray()
 
             def read_errors():  # drained so the agent never blocks on a full pipe; only the end is kept
@@ -400,7 +417,7 @@ def _worker(tid, argv_factory, project_lock):
             card = heuristic_card(task['title'], [{'role': 'assistant', 'text': reply}])
             state = 'uncertain' if uncertain else 'stopped' if cancelled else 'failed' if error else 'needs_you' if card['decide'] else 'idle'
             c.execute('UPDATE tasks SET state=?,session=?,reply=?,error=?,updated=?,version=version+1 WHERE id=?',
-                      (state, sid, reply, error, time.time(), tid))
+                      (state, sid, reply, error or note, time.time(), tid))
             c.execute('UPDATE commands SET state=?,prompt=? WHERE id=?',
                       ('uncertain' if uncertain else 'cancelled' if cancelled else 'failed' if error else 'completed', '', command['id']))
             c.execute("UPDATE commands SET state='completed' WHERE task=? AND kind='stop' AND state='accepted'", (tid,))
