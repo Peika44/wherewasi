@@ -10,11 +10,15 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, focus, hooks, i18n, install, store
-from .i18n import status as status_label
+from . import __version__, focus, hooks, i18n, install, store, semantics
 from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
+LABEL = semantics.LABEL
+
+
+def status_label(st: str) -> str:
+    return LABEL.get(st, st)
 COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2"}
 
 
@@ -108,7 +112,7 @@ def live_status(sess: dict, gone=frozenset()) -> str:
     """Hooks can't see every resume (e.g. you approved a permission or typed into Codex).
     If the agent's log moved after it stopped, it is running again.
     gone: keys from gone_claude_sessions(), shown as ended."""
-    status = sess.get("status", "idle")
+    status = semantics.status(sess)
     if status == "ended":
         return status
     if sess.get("key") in gone:
@@ -133,6 +137,8 @@ def inbox(show_all: bool = False):
     sessions = list(store.load_sessions().values())
     gone = gone_claude_sessions(sessions, claude_ttys())
     for sess in sessions:
+        if not show_all and semantics.auxiliary_reason(sess):
+            continue
         st = live_status(sess, gone)
         if not show_all and st == "ended":
             continue
@@ -148,17 +154,23 @@ def user_text(sess: dict, field: str) -> str:
     return strip_wrappers(sess.get(field) or "")
 
 
+def time_label(st, sess):
+    # updated includes notes and worker writes, so never use it as agent activity.
+    if st == "needs_you":
+        stamp = sess.get("status_since")
+        return f"已等 {ago(stamp)}" if stamp else "等待时长未知"
+    stamp = sess.get("activity_at") or sess.get("status_since")
+    if st == "working" and sess.get("status") != "working":
+        return "日志有活动"
+    return f"更新于 {ago(stamp)} 前" if stamp else "更新时间未知"
+
+
 def next_line(st: str, sess: dict) -> str:
-    card = sess.get("card") or {}
-    if st == "working":
-        return "… " + (user_text(sess, "last_user") or card.get("goal") or "")
-    if card.get("decide"):
-        return card["decide"]
-    if sess.get("waiting_reason"):
-        return sess["waiting_reason"]
-    if sess.get("note"):
-        return "✎ " + sess["note"]
-    return card.get("done") or user_text(sess, "last_user")
+    ask, _ = semantics.action(sess) if st == "needs_you" else ("", [])
+    if ask:
+        return semantics.brief(ask, 90)
+    value, source = semantics.progress(sess, st)
+    return ("回复节选：" if source == "reply" else "") + semantics.brief(value, 80)
 
 
 PROJECT_MAX = 25  # display columns for "project tag" in `wwi ls`
@@ -237,19 +249,23 @@ def cmd_ls(args) -> int:
             print(idea_hint)
         return 0
     width = shutil.get_terminal_size((100, 20)).columns
-    labels = project_labels(rows)
-    proj_w = project_width(rows, labels)
-    head = ls_header(proj_w)
-    print(_dim(head))
-    rest = max(20, width - display_width(head) + 4)
     links = focus.links_enabled()
-    for i, (st, sess) in enumerate(rows, 1):
-        word = _color(fit(status_label(st), 10), COLOR.get(st, "0"))
-        project = fit(labels[sess["key"]], proj_w)
-        if links and sess.get("term"):
-            project = focus.hyperlink(project, focus.url_for(sess["key"]))
-        print(f"{i:>2}  {word}{ago(sess.get('status_since')):>4}  {sess.get('agent', '?'):<7}"
-              f"{project} {fit(next_line(st, sess), rest).rstrip()}")
+    tags = project_tags(rows)
+    for group, states in semantics.GROUPS:
+        members = [(i, st, sess) for i, (st, sess) in enumerate(rows, 1) if st in states]
+        if not members:
+            continue
+        print(_dim(group))
+        for i, st, sess in members:
+            # fit() collapses whitespace, so the indent goes on after it
+            title = fit(semantics.task_title(sess), width - 4).rstrip()
+            if links and sess.get("term"):
+                title = focus.hyperlink(title, focus.url_for(sess["key"]))
+            print(f"{i:>2}  " + _color(title, "1"))
+            print("    " + _color(fit(LABEL[st], 12).rstrip(), COLOR.get(st, "0")) + " · "
+                  + fit(next_line(st, sess), max(1, width - 7 - display_width(LABEL[st]))).rstrip())
+            project = join_tag(sess.get("project") or "?", tags[sess["key"]], PROJECT_MAX)
+            print("    " + _dim(fit(f"{project} · {sess.get('agent', '?')} · {time_label(st, sess)}", width - 4).rstrip()))
     print()
     if idea_hint:
         print(idea_hint)
@@ -277,27 +293,29 @@ def _resolve(target):
 
 def card_view(st: str, sess: dict) -> dict:
     """What a card says, for `wwi show` and `wwi watch`: labels in the session's language, the rows that have values."""
-    card = sess.get("card") or {}
-    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
-    L = (dict(goal="目标", done="刚做完", blocked="卡在", decide="要你决定", note="你的笔记", asked="你上次说",
-              ideas="这个项目的想法")
-         if zh else dict(goal="Goal", done="Just did", blocked="Stuck on", decide="You decide", note="Your note",
-                         asked="You last said", ideas="Ideas for this project"))
-    goal = strip_wrappers(card.get("goal") or "") or user_text(sess, "goal")
-    last = user_text(sess, "last_user")
-    rows = [(k, L[k], v) for k, v in (
-        ("goal", goal),
-        ("asked", last if last not in (goal, user_text(sess, "goal")) else ""),
-        ("done", card.get("done")),
-        ("blocked", card.get("blocked") or sess.get("waiting_reason")),
-    ) if v]
+    title = semantics.task_title(sess)
+    progress, source = semantics.progress(sess, st)
+    decide, options = semantics.action(sess) if st == "needs_you" else ("", [])
+    zh = semantics.is_zh(sess)
+    L = (dict(goal="最近任务", done="已有进展", reply="回复原文", blocked="卡在", decide="需要你做",
+              none="未识别到明确待办", note="你的笔记", ideas="这个项目的想法")
+         if zh else dict(goal="Latest task", done="Progress", reply="Agent said", blocked="Stuck on",
+                         decide="You need to", none="No clear action found", note="Your note",
+                         ideas="Ideas for this project"))
+    card = semantics.current_card(sess)
+    blocked = semantics.brief(card.get("blocked"), 180)
+    if blocked in (semantics.brief(progress, 180), semantics.brief(decide, 180)):
+        blocked = ""  # never repeat a line just to fill the card
+    rows = [("goal", L["goal"], title), ("done", L["reply"] if source == "reply" else L["done"], progress)]
+    if blocked:
+        rows.append(("blocked", L["blocked"], blocked))
     return {
         "zh": zh, "labels": L, "rows": rows,
-        "decide": card.get("decide") or "", "options": list(card.get("options") or []),
+        "decide": decide or L["none"], "has_action": bool(decide), "options": options,
         "note": sess.get("note") or "", "note_ago": ago(sess.get("note_at")),
-        "ideas": open_ideas(sess.get("project")),
+        "ideas": open_ideas(sess.get("project"), sess.get("cwd") or ""),
         "project": sess.get("project") or "?", "agent": sess.get("agent") or "?", "cwd": sess.get("cwd") or "",
-        "status": st, "ago": ago(sess.get("status_since")), "source": sess.get("card_source", "-"), "key": sess["key"],
+        "status": st, "ago": time_label(st, sess), "source": sess.get("card_source", "-"), "key": sess["key"],
     }
 
 
@@ -314,11 +332,10 @@ def cmd_show(args) -> int:
     if focus.links_enabled() and sess.get("term"):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
-    home = os.path.expanduser("~")
-    cwd = "~" + v["cwd"][len(home):] if v["cwd"].startswith(home + "/") else v["cwd"]
-    print(_dim(fit(cwd, width).rstrip()))
+    if getattr(args, "details", False):
+        print(_dim(v["cwd"]))
     print()
-    pad = 10 if v["zh"] else 13
+    pad = max(display_width(lab) for lab in [r[1] for r in v["rows"]] + [L["decide"], L["note"]]) + 2
 
     def row(label, value, max_lines=0, after=""):
         """label, then the value wrapped under itself (never back to column 0)."""
@@ -341,7 +358,11 @@ def cmd_show(args) -> int:
         print(f"💡 {L['ideas']}")
         print_ideas(v["ideas"], show_project=False, width=width)
     print()
-    print(_dim(fit(f"card: {v['source']} · session {v['key']}", width).rstrip()))
+    if getattr(args, "details", False):
+        print(_dim(fit(f"card: {v['source']} · session {v['key']}", width).rstrip()))
+    target = args.target if args.target and ":" not in str(args.target) else "<编号>"  # never echo a session ID
+    hint = f"⏎ 或 wwi go {target} 返回会话" + ("" if getattr(args, "details", False) else " · d / --details 看路径和会话 ID")
+    print(_dim(fit(hint, width).rstrip()))
     return 0
 
 
@@ -423,8 +444,14 @@ def _project_for(cwd: str):
     return "inbox", cwd, None
 
 
-def open_ideas(project=None):
+def open_ideas(project=None, cwd=None):
     ideas = [i for i in store.load_ideas() if not i.get("done_at")]
+    if cwd is not None:
+        # Existing records already contain cwd; no destructive migration needed.
+        # An absent path cannot safely identify one of several same-name projects.
+        return [i for i in ideas if cwd and i.get("cwd")
+                and os.path.realpath(i["cwd"]) == os.path.realpath(cwd)
+                and (project is None or i.get("project") == project)]
     return [i for i in ideas if project is None or i.get("project") == project]
 
 
@@ -597,6 +624,9 @@ def cmd_clear(args) -> int:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['remote']:
+        from .remote import main as remote_main
+        return remote_main(argv[1:])
 
     # Hooks and the worker take raw argv (Codex appends a JSON payload; --chain carries a command).
     if argv[:1] == ["hook"] and len(argv) >= 2:
@@ -629,6 +659,7 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("show", help="the full where-was-I card for one session")
     s.add_argument("target", nargs="?", help="number from `wwi ls`, session id prefix or project name")
+    s.add_argument("--details", action="store_true", help="show path, session ID and summary source")
     s.set_defaults(func=cmd_show)
 
     s = sub.add_parser("go", help="jump to the terminal tab or pane the agent runs in")

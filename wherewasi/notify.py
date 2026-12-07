@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.request
 
-from . import focus, i18n, store
+from . import focus, i18n, store, semantics
 from .text import has_cjk, trunc
 
 PUSH_GAP = 60  # seconds between two pushes for one session
@@ -75,7 +75,7 @@ def headline(sess: dict):
     card = sess.get("card") or {}
     zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
     words = i18n.STATUS["zh" if zh else i18n.lang()]
-    status = sess.get("status")
+    status = semantics.status(sess)
     word = words.get(status) or words["idle"]
     agent = sess.get("agent") or "?"
     name = AGENT_NAMES.get(agent, agent)
@@ -99,16 +99,20 @@ def project_label(sess: dict) -> str:
 
 def for_session(sess: dict, in_hook: bool = False) -> None:
     """Tell every configured backend. in_hook: we're inside an agent's hook, so nothing may wait on the network."""
+    if semantics.auxiliary_reason(sess):
+        return
     cfg = store.load_config()
     mode = cfg.get("notify", "all")
-    status = sess.get("status")
+    status = semantics.status(sess)
+    if status not in ("needs_you", "idle"):
+        return
     if mode == "off" or (mode == "needs_you" and status != "needs_you"):
         return
     backends = cfg.get("notify_backends") or ["desktop"]
     if "desktop" in backends:
         card = sess.get("card") or {}
         title, subtitle = headline(sess)
-        body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or "finished a turn"
+        body = semantics.action(sess)[0] or card.get("done") or "finished a turn"
         send(title, body, sess.get("key", ""), subtitle)
     if "ntfy" in backends and cfg.get("ntfy_topic"):
         if in_hook and not os.environ.get("WWI_SYNC"):
@@ -131,13 +135,18 @@ def push_later(key: str) -> None:
 def push_message(sess: dict, detail: str = "minimal"):
     """(title, body). minimal never includes anything the agent or you wrote."""
     card = sess.get("card") or {}
-    status = sess.get("status")
-    line = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {i18n.phrase(status)}"
+    status = semantics.status(sess)
+    zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
+    if status == "needs_you":
+        label = "在等你" if zh else "needs you"
+    else:
+        label = "有新回复" if zh else "new reply"
+    line = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {label}"
     if detail != "full":
         return "wherewasi", line
-    body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or line
-    opts = card.get("options") or []
-    if card.get("decide") and opts:
+    body = semantics.action(sess)[0] or card.get("done") or line
+    request, opts = semantics.action(sess)
+    if request and opts:
         body += "\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(opts, 1))
     return line, body[:2000]
 
@@ -173,18 +182,25 @@ def push_session(sess: dict, cfg=None) -> bool:
     """Push one session's state, once per change and at most every PUSH_GAP seconds. True if it was sent."""
     try:
         cfg = cfg or store.load_config()
-        if not sess or not cfg.get("ntfy_topic"):
+        if not sess or semantics.auxiliary_reason(sess) or not cfg.get("ntfy_topic"):
             return False
-        status = sess.get("status")
+        status = semantics.status(sess)
         if status not in ("needs_you", "idle"):
             return False
-        decide = (sess.get("card") or {}).get("decide") or sess.get("waiting_reason") or ""
-        if not store.claim_push(sess["key"], f"{status}|{decide}", time.time(), PUSH_GAP):
+        decide = semantics.action(sess)[0]
+        signature = f"{status}|{decide}"
+        token = store.claim_push(sess["key"], signature, time.time(), PUSH_GAP)
+        if not token:
             return False
         title, body = push_message(sess, cfg.get("ntfy_detail", "minimal"))
         priority = "high" if status == "needs_you" else "default"
         tags = ["warning" if status == "needs_you" else "white_check_mark", str(sess.get("agent") or "agent")]
-        return ntfy_post(cfg, title, body, priority, tags) is None
+        success = False
+        try:
+            success = ntfy_post(cfg, title, body, priority, tags) is None
+            return success
+        finally:
+            store.finish_push(sess["key"], token, signature, time.time(), success)
     except Exception:
         store.log_error("push")
         return False

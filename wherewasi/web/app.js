@@ -1,0 +1,75 @@
+'use strict';
+const $ = id => document.getElementById(id);
+let token = '', data = null, selected = null, filter = 'all', busy = false, lastOK = 0;
+// Keep a request's ID across uncertain network failures; never silently replay.
+let retry = null;
+const labels = {queued:'等待启动',running:'进行中',stopping:'正在停止',stopped:'已停止',idle:'有新回复',needs_you:'需要你处理',failed:'执行异常',uncertain:'需要本机检查',working:'进行中',ended:'会话结束'};
+const deliveryLabels = {queued:'已保存，等待执行',running:'正在执行',completed:'本轮已返回',failed:'执行失败，请查看错误',uncertain:'发送结果不确定，未自动重试',cancelled:'已取消',accepted:'已接收停止请求'};
+function error(message){$('error').textContent=message; $('error').hidden=!message;}
+async function api(path, body){
+ const response = await fetch(path,{method:body?'POST':'GET',headers:{Authorization:`Bearer ${token}`,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(12000)});
+ const result=await response.json();
+ if(!response.ok){const e=new Error(result.error||'请求失败');e.status=response.status;throw e;}
+ return result;
+}
+function ago(ts){const seconds=Math.max(0,Math.floor(Date.now()/1000-ts));return seconds<60?`${seconds} 秒前` : seconds<3600?`${Math.floor(seconds/60)} 分钟前`:`${Math.floor(seconds/3600)} 小时前`;}
+function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
+function card(task,watched=false){
+ const state=watched?task.status:task.state, el=node('button',undefined,`card ${state}`); el.type='button';
+ el.append(node('span',`${watched?task.project:task.projectName} · ${task.agent}${watched?' · 只读':''}`,'tag'),node('h2',task.title),node('p',task.recap||task.progress||task.error||'任务已收到，等待新的进展。'));
+ if(task.action)el.append(node('p',task.action,'todo'));
+ const footer=node('footer');footer.append(node('span',labels[state]||state,'badge'),node('span',watched?task.time:`更新于 ${ago(task.updated)}`));el.append(footer);
+ el.onclick=()=>openDetail(task.id,watched);return el;
+}
+function render(){
+ const tasks=data.tasks;
+ $('stats').replaceChildren(...[['需要你',tasks.filter(t=>t.state==='needs_you').length],['进行中',tasks.filter(t=>['running','queued','stopping'].includes(t.state)).length],['任务',tasks.length]].map(([label,count])=>{const e=node('span');e.append(node('strong',String(count)),document.createTextNode(label));return e;}));
+ const visible=tasks.filter(t=>filter==='all'||(filter==='running'?['running','queued','stopping'].includes(t.state):filter==='idle'?['idle','failed','uncertain','stopped'].includes(t.state):t.state===filter));
+ const order={needs_you:0,failed:1,uncertain:1,idle:2,running:3,queued:3,stopping:3,stopped:4};visible.sort((a,b)=>order[a.state]-order[b.state]);
+ $('cards').replaceChildren(...visible.map(t=>card(t)));
+ if(!visible.length)$('cards').append(node('p',tasks.length?'这个分组暂无任务。':'还没有远程任务。新建一个 block，让这台电脑上的 agent 开始工作。','empty'));
+ $('watched').replaceChildren(...data.watched.map(t=>card(t,true)));
+ if(!data.watched.length)$('watched').append(node('p','暂无已有会话；运行已安装 hook 的 agent 后会显示在这里。','empty'));
+ if(selected&&$('detail').open)updateDetail();
+}
+async function refresh(){
+ if(!token)return;
+ try{data=await api('/api/snapshot');lastOK=Date.now();$('connection').textContent=`已连接 · 刚刚同步 · 执行在服务所在电脑`;render();}
+ catch(e){$('connection').textContent=`连接中断 · ${lastOK?'最后同步于 '+ago(lastOK/1000):'尚未同步'} · 暂停发送`; if(e.status===401)lock();}
+}
+function updateDetail(){
+ const task=(selected.watched?data.watched:data.tasks).find(t=>t.id===selected.id);if(!task)return;
+ const state=selected.watched?task.status:task.state;
+ $('detailStatus').textContent=labels[state]||state;$('detailTitle').textContent=task.title;
+ $('detailMeta').textContent=`${selected.watched?task.project:task.projectName} · ${task.agent}${selected.watched?' · 只读监控': ' · 更新于 '+ago(task.updated)}`;
+ $('recap').textContent=task.recap||task.progress||'暂无可用进展摘要';$('action').textContent=task.action||'未识别到明确待办';
+ $('reply').textContent=task.reply||'';$('replySection').hidden=!task.reply;$('taskError').textContent=task.error||'';
+ $('sendForm').hidden=selected.watched||!['idle','needs_you'].includes(state)||!task.session;
+ $('stop').hidden=selected.watched||['stopped','stopping','uncertain'].includes(state);
+ const command=data.commands.find(c=>c.task===task.id);
+ const receipt=command?.kind==='stop'&&command.state==='completed'?'任务已停止':command?(deliveryLabels[command.state]||command.state):'';
+ $('delivery').textContent=selected.watched?'这是已有终端会话，请在原会话继续；远程输入只支持本面板创建的任务。':command?`最近操作：${receipt} · ${ago(command.created)}`:'';
+}
+function openDetail(id,watched){selected={id,watched};$('followup').value='';updateDetail();$('detail').showModal();}
+async function send(body){
+ if(busy)return;
+ if(Date.now()-lastOK>15000){error('连接已过期，请等待重新同步后发送');return;}
+ busy=true;error('');
+ const content=JSON.stringify({...body,version:undefined});
+ const request=retry?.content===content?retry.request:{...body,requestId:crypto.randomUUID()};
+ retry={content,request};
+ document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=true);
+ try{const result=await api('/api/command',request);retry=null;await refresh();return result;}
+ catch(e){if(e.status)retry=null;error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
+ finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
+}
+$('loginForm').onsubmit=async e=>{e.preventDefault();token=$('token').value.trim();try{data=await api('/api/snapshot');lastOK=Date.now();$('token').value='';$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;error('');render();await refresh();}catch(e){token='';error(e.message);}};
+function lock(){token='';data=null;selected=null;retry=null;$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
+$('logout').onclick=lock;
+$('new').onclick=()=>{if(!data.projects.length){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));$('create').showModal();};
+$('createForm').onsubmit=async e=>{e.preventDefault();const result=await send({kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value});if(result){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
+$('sendForm').onsubmit=async e=>{e.preventDefault();const task=data.tasks.find(t=>t.id===selected.id);const result=await send({kind:'send',task:task.id,version:task.version,prompt:$('followup').value});if(result)$('followup').value='';};
+$('stop').onclick=async()=>{const task=data.tasks.find(t=>t.id===selected.id);await send({kind:'stop',task:task.id,version:task.version});};
+for(const b of document.querySelectorAll('.close'))b.onclick=()=>b.closest('dialog').close();
+for(const b of document.querySelectorAll('[data-filter]'))b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('[data-filter]').forEach(x=>x.classList.toggle('active',x===b));render();};
+setInterval(refresh,4000);

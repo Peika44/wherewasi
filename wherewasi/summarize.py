@@ -18,10 +18,10 @@ from . import store
 
 PROMPT = """You write a "where was I" card for a developer who runs several coding agents at once and is switching back to this one. They have forgotten the details. Read the conversation excerpt and reply with ONLY a JSON object, no markdown:
 {"goal": "...", "done": "...", "blocked": "...", "decide": "...", "options": ["..."]}
-- goal: what this session is trying to achieve overall, one short sentence
+- goal: the latest active task, not necessarily the first request, one short sentence
 - done: what the agent just finished, concrete (files, results, numbers), at most 2 short sentences
 - blocked: what it is stuck on or waiting for; "" if nothing
-- decide: the one question or decision the human must answer now; "" if none
+- decide: only an explicit unresolved request for authorization, a choice, or missing input in the latest reply; "" if uncertain. A question mark, turn ending, completion report, rhetorical question or optional offer is not a pending action. Never repeat done here.
 - options: the concrete choices for that decision (max 4); [] if none
 Write in the same language the human writes in. Be terse.
 """
@@ -55,7 +55,7 @@ def parse_card(output: str):
 
 
 def pick_backend(cfg: dict) -> str:
-    name = cfg.get("summarizer", "auto")
+    name = cfg.get("summarizer", "heuristic")
     if name != "auto":
         return name
     if os.environ.get("ANTHROPIC_API_KEY"):

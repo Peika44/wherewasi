@@ -16,7 +16,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import focus, notify, store
+from . import focus, notify, store, semantics
 from .summarize import summarize
 from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrappers, trunc
 
@@ -147,7 +147,7 @@ def handle_claude(payload: dict):
         store.update_session(
             key,
             {**base, "status": "working", "status_since": now, "waiting_reason": "", "last_user": trunc(prompt, 300),
-             "ended_at": 0},
+             "ended_at": 0, "card": {}, "waiting_kind": "", "activity_at": now},
             defaults={"goal": trunc(prompt, 300)},
             incr_turn=True,
         )
@@ -155,7 +155,7 @@ def handle_claude(payload: dict):
     if event == "SessionEnd":
         store.append_event({"agent": "claude", "event": event, "key": key, "reason": payload.get("reason", "")})
         if store.get_session(key):  # never create a row just to say it ended
-            store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now})
+            store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now}, incr_turn=True)
         return None
     base["term"] = _term()
     store.append_event({"agent": "claude", "event": event, "key": key})
@@ -164,7 +164,7 @@ def handle_claude(payload: dict):
             end_cleared(key, cwd, base["term"], now)
         return None  # the session shows up with its first prompt
     if event == "Stop":
-        sess = store.update_session(key, {**base, "status": "idle", "status_since": now, "waiting_reason": ""})
+        sess = store.update_session(key, {**base, "status": "idle", "status_since": now, "activity_at": now, "waiting_reason": "", "waiting_kind": ""})
         spawn_worker(key, sess["turn"], do_notify=True)
     elif event == "Notification":
         ntype = payload.get("notification_type") or ""
@@ -173,8 +173,15 @@ def handle_claude(payload: dict):
         is_idle_nag = ntype in _IDLE_NOTICE or "waiting for your input" in message.lower()
         if is_idle_nag and current.get("status") in ("idle", "needs_you"):
             return  # already told the user at Stop
+        request, _ = semantics.find_question(message)
+        if ntype not in semantics.ACTION_NOTICES and not request:
+            return  # e.g. auth_success: nothing for you to do, and no reason to touch the card
+        # A new wait: bump the turn so a late card worker can't overwrite it, and drop the
+        # previous turn's reply so it isn't shown as this turn's progress.
         sess = store.update_session(
-            key, {**base, "status": "needs_you", "status_since": now, "waiting_reason": trunc(message, 200)}
+            key, {**base, "status": "needs_you", "status_since": now, "activity_at": now,
+                  "waiting_reason": trunc(message, 200), "waiting_kind": ntype or "request",
+                  "card": {}, "recent": []}, incr_turn=True,
         )
         notify.for_session(sess, in_hook=True)
 
@@ -197,7 +204,7 @@ def end_cleared(key: str, cwd: str, term: dict, now: float) -> None:
         if (old["key"] != key and old.get("agent") == "claude" and old.get("cwd") == cwd
                 and old.get("status") != "ended" and (old.get("created") or 0) < now
                 and same_terminal(old.get("term"), term)):
-            store.update_session(old["key"], {"status": "ended", "status_since": now, "ended_at": now})
+            store.update_session(old["key"], {"status": "ended", "status_since": now, "ended_at": now}, incr_turn=True)
 
 
 # ---------------------------------------------------------------- Codex
@@ -261,6 +268,9 @@ def handle_codex(payload: dict) -> None:
         "project": project_name(cwd),
         "status": "idle",
         "status_since": time.time(),
+        "activity_at": time.time(),
+        "waiting_kind": "",
+        "card": {},
         "waiting_reason": "",
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
@@ -307,7 +317,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     card = heuristic_card(goal, recent)
     status = _status_after(key, "needs_you" if card["decide"] else "idle")
     sess = store.update_session(
-        key, {"recent": recent, "card": card, "card_source": "heuristic", "status": status},
+        key, {"recent": recent, "card": card, "card_source": "heuristic", "card_turn": turn, "status": status},
         defaults=defaults, if_turn=turn,
     )
     if sess is None:
@@ -321,9 +331,14 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         store.log_error(f"summarize {key}")
         return
     if llm_card:
+        llm_card = semantics.grounded_card(llm_card, recent)
         llm_card["goal"] = llm_card.get("goal") or card["goal"]
         status = _status_after(key, "needs_you" if llm_card.get("decide") else "idle")
-        store.update_session(key, {"card": llm_card, "card_source": source, "status": status}, if_turn=turn)
+        updated = store.update_session(key, {"card": llm_card, "card_source": source, "card_turn": turn, "status": status}, if_turn=turn)
+        # Notify when the model discovers a wait that the heuristic missed. Merely
+        # rephrasing the same question must not produce a second desktop alert.
+        if updated and do_notify and updated.get("status") == "needs_you" and sess.get("status") != "needs_you":
+            notify.for_session(updated)
 
 
 # ---------------------------------------------------------------- entry

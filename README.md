@@ -9,34 +9,52 @@ handles all three:
 
 - **It tells you when an agent needs you.** It uses the hooks that Claude Code and Codex already have, so
   you don't have to keep checking each terminal.
-- **It tells you where you left off.** Each time an agent stops, a small model reads the last part of the
-  conversation and writes a four-line card: the goal, what the agent just did, what it's stuck on, and the
+- **It tells you where you left off.** Each time an agent stops, it builds a local heuristic card.
+  An optional small model can read the last part of the conversation to improve the card: the goal, what the agent just did, what it's stuck on, and the
   decision it needs from you, with the options.
 - **It keeps your stray ideas.** Type `++ idea` in Claude Code, or run `wwi idea "…"` anywhere. The idea
   waits on the right project's card.
 
-Scope and priorities: [docs/VISION.md](docs/VISION.md)
+Scope and priorities: [docs/VISION.md](docs/VISION.md) · [Community alpha plan](docs/COMMUNITY_ALPHA.md)
 
 ```
 $ wwi
- #  STATUS     AGO  AGENT  PROJECT         NEXT
- 1  NEEDS YOU   3m  codex  oura            这半年有没有便血或黑便、明显体重下降？
- 2  YOUR TURN   1m  claude stock_tracking  改完 TrendCheck.swift 的止盈计算
- 3  RUNNING    12s  claude blog            … 把 RSS 改成全文输出
+需要你处理
+ 1  选择通知去重方案
+    需处理 · 请选择下一步方案：
+    wherewasi · codex · 已等 3m
+可查看
+ 2  改进通知设置
+    有新回复 · 已改成只在需要你时提醒。
+    wherewasi · codex · 更新于 1m 前
+进行中
+ 3  调整中英文窄屏布局
+    进行中 · 正在处理最近任务
+    wherewasi · claude · 更新于 12s 前
 
-$ wwi show 1
-oura · codex · NEEDS YOU (3m)
-~/Documents/side_project/oura
+$ wwi show 2
+wherewasi · codex · 有新回复 (更新于 1m 前)
 
-目标      加睡眠目标、每周总结和肠胃记录
-刚做完    确认现有睡眠日记和标签可以复用
-要你决定  这半年有没有便血或黑便、明显体重下降？
-            1) 没有这些情况
-            2) 有其中一种或多种
-            3) 不确定
+最近任务    改进通知设置
+已有进展    已改成只在需要你时提醒。
+需要你做    未识别到明确待办
 ```
 
 The card is written in the language you use with the agent.
+
+## Native macOS window
+
+An optional local app shows one card per session: recent progress, a concrete next step, and a return button
+when a terminal target is available. Search by task, project or agent; expand details only when needed.
+Useful recaps are shown as progress plus next step. Pure title-generation records are hidden by default.
+
+```bash
+python3 tools/build_macos.py       # from this checkout; requires Apple's Command Line Tools
+open build/Wherewasi.app           # or double-click it in Finder
+```
+
+This is a developer build for macOS 13+: keep the checkout and build-time Python installation in place.
+It uses the same local state as the CLI and adds no server or model calls. [Details and verification](docs/MACOS_APP.md).
 
 ## Catch a thought before it's gone
 
@@ -134,9 +152,12 @@ terminal.
 ![wwi watch: sessions grouped by status on the left, the selected session's card on the right](docs/watch.svg)
 
 Sessions waiting on you are on the left, grouped by status. The selected session's card is on the right.
-Click a row to select it and double-click it to jump to that agent, or use the keys in the bottom bar.
+Rows lead with the latest task, a short action or progress line, and a labeled wait/update time.
+A new reply is not automatically an action or a completed task. Click a row to select it and double-click
+it to jump to that agent, or use the keys in the bottom bar.
 `1`–`9` jump straight to that row. `i` files an idea under the selected session's project, and `a` also shows
-ended and old sessions. Below 100 columns the card goes under the list.
+ended and old sessions. `d` expands paths, session IDs and summary metadata; PageUp/PageDown scrolls
+the card. Below 100 columns the card goes under the list. See [state semantics and rendered examples](docs/TUI_SEMANTICS.md).
 
 The panel uses [Textual](https://textual.textualize.io); nothing else in wherewasi does. `wwi watch --plain`
 is a lighter curses version of the same panel.
@@ -157,7 +178,7 @@ Codex ─────── notify (agent-turn-complete) ───────�
 
 - Hooks return in about 0.1 s and print nothing. The card is built by a detached worker.
 - The worker writes a heuristic card right away by reading the last agent message for a question and its
-  options. A model card replaces it a few seconds later.
+  options. If you enable a model, its card replaces it a few seconds later.
 - If you've moved on before the card is ready (you sent a new prompt, or the agent finished another turn),
   the stale card is dropped.
 
@@ -194,7 +215,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 
 | key | env | default | |
 |---|---|---|---|
-| `summarizer` | `WWI_SUMMARIZER` | `auto` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
+| `summarizer` | `WWI_SUMMARIZER` | `heuristic` | Options: `anthropic` (uses `ANTHROPIC_API_KEY`), `claude-cli` (`claude -p --model haiku`, which uses your Claude Code login), `heuristic` (no model). `auto` uses the first of these that's available. |
 | `model` | `WWI_MODEL` | `claude-haiku-5-5` | The model for the `anthropic` backend. |
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
 | `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
@@ -204,9 +225,18 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
-**Privacy:** state stays on your machine in `~/.wherewasi`. The only data that leaves it is the last ~12k
-characters of a conversation, sent to the summarizer you picked. Use `heuristic` to send nothing. With
-`claude-cli`, each card shows up as a short session in Claude Code's history.
+**Privacy:** summarization defaults to `heuristic`, which makes no model requests, even if an API key or
+Claude CLI is available. State stays in `~/.wherewasi`. To opt into model summaries, set `summarizer` in
+`~/.wherewasi/config.json` to `anthropic`, `claude-cli`, or `auto`; existing explicit settings are preserved.
+These backends send the session goal and roughly the last 12k characters of conversation to the selected
+provider. `anthropic` uses your API key and API billing; `claude-cli` uses your Claude Code account and
+creates a short session in its history. Explicit `auto` selects an available backend; it is not offline mode.
+Phone push is separately opt-in: `minimal` sends project/agent metadata, and `full` also sends the question
+and options to your configured ntfy server.
+
+Cards separate projects by their canonical directory path, so folders with the same name do not share
+ideas. Worktrees remain separate. Old ideas without a directory remain available in `wwi ideas` but cannot
+be safely assigned to a project card. `wwi ideas -p NAME` remains a name-based search across directories.
 
 ## Known gaps
 
@@ -228,7 +258,7 @@ characters of a conversation, sent to the summarizer you picked. Use `heuristic`
 ## 中文说明
 
 同时开好几个 coding agent 时，切到一个就容易忘了另一个，切回去还要想半天。wherewasi 用 Claude Code
-和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"：目标、刚做完什么、
+和 Codex 自带的 hooks，在 agent 需要你时发通知，并在每次停下时生成一张"回来卡片"（默认本地规则，可主动启用模型摘要）：目标、刚做完什么、
 卡在哪、要你决定什么（带选项）。安装方法是先 `pipx install git+https://github.com/Peika44/wherewasi`，
 再运行 `wwi install`。之后输入 `wwi` 打开收件箱，`wwi show 1` 查看卡片，`wwi note "…"` 给自己留言。
 
@@ -246,6 +276,15 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 里开 agent；从 MacBook SSH 进来时，`wwi go` 和 `wwi watch` 里的回车会直接 `tmux attach` 到那个 pane。
 `wwi phone setup` 会把通知推到手机上的 ntfy app，默认只说“哪个项目在等你”，不带问题原文。具体步骤见上面的
 “Run it on an always-on Mac”一节。
+
+### Private task panel (local validation preview)
+
+A browser card workspace can create tasks in locally registered projects, show recaps and saved replies,
+continue managed tasks, and stop them. Existing terminal sessions stay read-only. It listens only on
+loopback and requires a token; private-network deployment is a separate step.
+
+Try it without model calls: `python3 tools/preview_remote.py`, then open `http://127.0.0.1:8766`.
+Use the temporary demo key `local-preview-only`. See [setup, scope and validation](docs/REMOTE_PANEL.md).
 
 ## License
 

@@ -24,9 +24,8 @@ from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
 from textual.widgets import Input, Rule, Static
 
-from . import cli, focus
+from . import cli, focus, semantics
 from .i18n import t
-from .text import fit
 from .tui import save_idea
 
 # Colour only says status; everything else is a grey. Fixed dark, whatever the terminal's theme.
@@ -34,8 +33,8 @@ RED, YELLOW, GREEN = "#e5484d", "#e9b949", "#46a758"
 BG, RAISED, SELECTED, LINE = "#161618", "#1e1e21", "#2a2a2e", "#3a3a40"
 TEXT, BRIGHT, GREY, DIM = "#d4d4d8", "#ffffff", "#8b8b94", "#5c5c66"
 STATUS_COLOR = {"needs_you": RED, "idle": YELLOW, "working": GREEN, "ended": DIM}
-GROUPS = (("waiting", ("needs_you", "idle")), ("running", ("working",)), ("ended", ("ended",)))  # i18n keys
-KEYS = (("↑↓", "k_select"), ("⏎", "k_jump"), ("k_space", "k_full"), ("i", "k_idea"), ("a", "k_all"), ("q", "k_quit"))
+GROUPS = semantics.GROUPS
+KEYS = (("↑↓", "选择"), ("⏎", "返回会话"), ("d", "详情"), ("Pg↑↓", "翻卡片"), ("空格", "全屏"), ("i", "想法"), ("a", "全部"), ("q", "退出"))
 NARROW = 100  # below this many columns the card goes under the list
 
 
@@ -44,10 +43,10 @@ def one_line(s) -> str:
 
 
 def summary_text(rows, n_ideas: int) -> Text:
-    waiting = sum(st in ("needs_you", "idle") for st, _ in rows)
+    waiting = sum(st == "needs_you" for st, _ in rows)
+    readable = sum(st == "idle" for st, _ in rows)
     running = sum(st == "working" for st, _ in rows)
-    return Text.assemble(("● ", RED), (f"{waiting} {t('waiting')}", TEXT), "   ",
-                         ("● ", GREEN), (f"{running} {t('running')}", TEXT),
+    return Text.assemble(("● ", RED), (f"{waiting} 需处理 · {readable} 可查看", TEXT), "   ", ("● ", GREEN), (f"{running} 进行中", TEXT),
                          "   ", (f"💡 {n_ideas}", YELLOW))
 
 
@@ -56,13 +55,12 @@ def keys_text() -> Text:
     for n, (key, what) in enumerate(KEYS):
         if n:
             parts.append(("  ·  ", DIM))
-        key = t(key) if key.startswith("k_") else key
-        parts += [(f" {key} ", "#1c1c1f on #a8a8b0"), (f" {t(what)}", GREY)]
+        parts += [(f" {key} ", "#1c1c1f on #a8a8b0"), (f" {what}", GREY)]
     return Text.assemble(" ", *parts)
 
 
 class SessionRow(Widget):
-    """Two lines: ● project  agent · time, then what's next. The selected row gets a grey background
+    """Three lines: the task, its status and what's next, then project · agent · time. The selected row gets a grey background
     and a two-cell bar in its status colour on the left."""
 
     def __init__(self, st: str, sess: dict, index: int, tag: str = ""):
@@ -81,19 +79,18 @@ class SessionRow(Widget):
         mine = self.has_class("-selected")
         color = STATUS_COLOR.get(self.st, GREY)
         bar = Text("  ", style=f"on {color}") if mine else Text("  ")
-        meta = f"{self.sess.get('agent', '?')} · {cli.ago(self.sess.get('status_since'))}"
+        # the tag tells a project's sessions apart (branch or goal), as in `wwi ls`
+        project = cli.join_tag(self.sess.get("project") or "?", self.tag, cli.PROJECT_MAX)
+        meta = f"{project} · {self.sess.get('agent', '?')} · {cli.time_label(self.st, self.sess)}"
+        first = Text.assemble(bar, (f" {self.index + 1} ", GREY),
+                              (semantics.task_title(self.sess), f"bold {BRIGHT if mine else TEXT}"))
+        second = Text.assemble(bar, "   ", (cli.LABEL.get(self.st, self.st) + " · ", color),
+                               (one_line(cli.next_line(self.st, self.sess)), TEXT))
+        third = Text.assemble(bar, "   ", (meta, GREY))
         width = max(1, self.size.width)
-        # the project name gives way first, so the tag that tells sessions apart stays readable
-        room = width - 5 - 2 - cell_len(meta) - (cell_len(self.tag) + 1 if self.tag else 0)
-        project = one_line(self.sess.get("project")) or "?"
-        if self.tag and cell_len(project) > room:
-            project = fit(project, max(4, room)).rstrip()
-        first = Text.assemble(bar, " ", ("● ", color), (project, f"bold {BRIGHT if mine else TEXT}"),
-                              (f" {self.tag}" if self.tag else "", TEXT), "  ", (meta, GREY))
-        second = Text.assemble(bar, "   ", (one_line(cli.next_line(self.st, self.sess)), TEXT if mine else GREY))
-        for line in (first, second):
+        for line in (first, second, third):
             line.truncate(width, overflow="ellipsis")
-        return Text("\n").join([first, second])
+        return Text("\n").join([first, second, third])
 
     def on_click(self, event) -> None:
         self.screen.select(self.key)
@@ -129,6 +126,9 @@ class InboxScreen(Screen):
         Binding("down,j", "move(1)", show=False),
         Binding("enter", "jump", show=False),
         Binding("space", "full", show=False),
+        Binding("d", "details", show=False),
+        Binding("pagedown", "scroll_card(8)", show=False),
+        Binding("pageup", "scroll_card(-8)", show=False),
         Binding("i", "idea", show=False),
         Binding("a", "all", show=False),
         Binding("escape", "back", show=False),
@@ -142,6 +142,7 @@ class InboxScreen(Screen):
         self.sel = None
         self._list_shape = None
         self._card_sig = None
+        self.details = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -187,7 +188,7 @@ class InboxScreen(Screen):
             for name, statuses in GROUPS:
                 members = [(i, st, s) for i, (st, s) in enumerate(self.rows) if st in statuses]
                 if members:
-                    widgets.append(Static(t(name), classes="group"))
+                    widgets.append(Static(name, classes="group"))
                     widgets += [SessionRow(st, s, i, tags[s["key"]]) for i, st, s in members]
             if not widgets:
                 widgets = [Static(t("empty"), classes="empty")]
@@ -212,7 +213,7 @@ class InboxScreen(Screen):
     async def draw_card(self, force: bool = False) -> None:
         st, sess = self.selected()
         v = cli.card_view(st, sess) if sess else None
-        sig = repr(v)
+        sig = repr((v, self.details))
         if sig == self._card_sig and not force:
             return
         self._card_sig = sig
@@ -221,13 +222,12 @@ class InboxScreen(Screen):
         if not v:
             box.border_title = ""
             return
-        where = (v["cwd"] or "").replace(os.path.expanduser("~"), "~", 1)
-        box.border_title = f"[b {BRIGHT}]{escape(v['project'])}[/]  [{GREY}]{escape(v['agent'])} · {escape(where)}[/]"
-        box.border_subtitle = f"[{STATUS_COLOR.get(st, GREY)}]●[/] [{GREY}]{escape(cli.status_label(st))} · {v['ago']}[/]"
+        box.border_title = f"[b {BRIGHT}]{escape(v['project'])}[/]  [{GREY}]{escape(v['agent'])}[/]"
+        box.border_subtitle = f"[{STATUS_COLOR.get(st, GREY)}]●[/] [{GREY}]{escape(cli.LABEL.get(st, st))} · {v['ago']}[/]"
         L = v["labels"]
         widgets = [self.field(label, value) for _, label, value in v["rows"]]
         if v["decide"]:
-            widgets.append(self.field(L["decide"], v["decide"], decide=True))
+            widgets.append(self.field(L["decide"], v["decide"], decide=v["has_action"]))
             for i, opt in enumerate(v["options"], 1):
                 widgets.append(Static(Text.assemble((f"{i}", f"bold {BRIGHT}"), ("  ", ""), (one_line(opt), TEXT)),
                                       classes="option"))
@@ -242,7 +242,19 @@ class InboxScreen(Screen):
                 if idea.get("context"):
                     line.append(f"\n     {one_line(idea['context'])}", style=DIM)
                 widgets.append(Static(line, classes="idea"))
+        widgets.append(Static(Text("⏎ 返回会话，查看上下文并继续 · d 展开/收起详情", style=GREY), classes="resume"))
+        if self.details:
+            widgets.append(self.field("完整路径", v["cwd"]))
+            widgets.append(self.field("Session ID", v["key"]))
+            widgets.append(self.field("摘要来源", v["source"]))
         await box.mount_all(widgets)
+
+    def action_scroll_card(self, delta: int) -> None:
+        self.query_one("#card", VerticalScroll).scroll_relative(y=delta, animate=False)
+
+    def action_details(self) -> None:
+        self.details = not self.details
+        self.run_worker(self.draw_card(force=True), exclusive=True, group="card")
 
     @staticmethod
     def field(label: str, value, decide: bool = False) -> Horizontal:
@@ -333,8 +345,11 @@ class WatchApp(App):
     #list {{ width: 45%; height: 100%; padding: 0 1 0 0; }}
     #card {{ width: 55%; height: 100%; border: round {LINE}; padding: 0 1; margin: 0 1 0 0;
              border-title-align: left; border-subtitle-align: right; }}
+    InboxScreen.narrow #top {{ layout: vertical; height: 2; }}
+    InboxScreen.narrow #brand {{ width: 100%; }}
+    InboxScreen.narrow #summary {{ width: 100%; }}
     InboxScreen.narrow #body {{ layout: vertical; }}
-    InboxScreen.narrow #list {{ width: 100%; height: auto; max-height: 50%; padding: 0; }}
+    InboxScreen.narrow #list {{ width: 100%; height: auto; max-height: 40%; padding: 0; }}
     InboxScreen.narrow #card {{ width: 100%; height: 1fr; margin: 0 1; }}
     InboxScreen.full #list {{ display: none; }}
     InboxScreen.full #card {{ width: 100%; margin: 0 1; }}
@@ -343,20 +358,25 @@ class WatchApp(App):
                       scrollbar-background-hover: {BG}; scrollbar-background-active: {BG}; }}
     .group {{ color: {GREY}; padding: 1 0 0 3; height: auto; }}
     .empty {{ color: {GREY}; padding: 1 2; }}
-    SessionRow {{ height: 2; margin: 0 0 1 0; }}
+    SessionRow {{ height: 3; margin: 0 0 1 0; }}
     SessionRow.-selected {{ background: {SELECTED}; }}
     SessionRow:hover {{ background: {RAISED}; }}
     SessionRow.-selected:hover {{ background: {SELECTED}; }}
     .field {{ height: auto; margin: 1 0 0 0; }}
-    .label {{ width: 10; color: {GREY}; }}
+    .label {{ width: 14; color: {GREY}; }}
     .label.decide {{ color: {RED}; text-style: bold; }}
     .value {{ width: 1fr; height: auto; }}
-    .option {{ width: auto; max-width: 100%; height: auto; border: round {LINE}; padding: 0 1; margin: 0 0 0 10; }}
+    .option {{ width: auto; max-width: 100%; height: auto; border: round {LINE}; padding: 0 1; margin: 0 0 0 14; }}
     .sep {{ color: {LINE}; margin: 1 0 0 0; }}
     .ideas-title {{ height: auto; }}
     .idea {{ height: auto; padding: 0 0 0 1; }}
-    #msg {{ height: 1; color: {GREY}; }}
-    #keys {{ dock: bottom; height: 1; background: {RAISED}; }}
+    #msg {{ height: auto; max-height: 5; color: {GREY}; }}
+    .resume {{ height: auto; margin: 1 0; }}
+    InboxScreen.narrow .field {{ layout: vertical; margin: 0 0 1 0; }}
+    InboxScreen.narrow .option {{ margin: 0; }}
+    InboxScreen.narrow .label {{ width: 100%; height: auto; }}
+    InboxScreen.narrow .value {{ width: 100%; }}
+    #keys {{ dock: bottom; height: auto; max-height: 3; background: {RAISED}; }}
     IdeaScreen {{ align: center middle; background: {BG} 60%; }}
     #idea-box {{ width: 70; max-width: 90%; height: auto; border: round {LINE}; background: {RAISED};
                  padding: 1 2; }}

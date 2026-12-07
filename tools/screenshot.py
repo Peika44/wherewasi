@@ -1,6 +1,8 @@
-"""Draw docs/watch.svg: `wwi watch` on made-up sessions. Needs textual. Run: python tools/screenshot.py"""
+"""Render representative synthetic sessions with Textual, never personal state.
+
+Run: python tools/screenshot.py. Outputs wide, narrow and expanded SVGs.
+"""
 import asyncio
-import json
 import os
 import re
 import sys
@@ -10,42 +12,52 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-os.environ.update(WWI_HOME=tempfile.mkdtemp(), WWI_SYNC="1", WWI_SUMMARIZER="heuristic", WWI_NOTIFY="off",
-                  WWI_NO_TERM="1")
-
-from wherewasi import app, store  # noqa: E402
-
-now = time.time()
-SESSIONS = [
-    ("codex:oura", "codex", "~/code/oura", "needs_you", 190, {
-        "goal": "睡眠和静息心率的周报", "done": "把这周的 HRV 和睡眠评分对齐到同一时间轴",
-        "decide": "周报要不要把咖啡因记录也画进去？", "options": ["画进去，按摄入时间标在睡眠曲线上", "先不画，只在文字里提"]}),
-    ("claude:stock", "claude", "~/code/stock_tracking", "idle", 70, {
-        "goal": "止盈改成按 R 倍数计算", "done": "改完 TrendCheck.swift 的止盈计算，测试全过"}),
-    ("claude:blog", "claude", "~/code/blog", "working", 12, {"goal": "把 RSS 改成全文输出"}),
-    ("codex:infra", "codex", "~/code/infra", "working", 300, {"goal": "Upgrade the CI runners to macOS 15"}),
-]
-for key, agent, cwd, st, ago, card in SESSIONS:
-    store.update_session(key, {"agent": agent, "cwd": cwd.replace("~", os.path.expanduser("~")),
-                               "project": cwd.rsplit("/", 1)[-1], "status": st, "status_since": now - ago,
-                               "goal": card["goal"], "last_user": card["goal"], "card": card,
-                               "card_source": "heuristic"})
-store.add_idea("周报里加一个“咖啡因截止时间”提醒", "oura", context="睡眠和静息心率的周报")
-store.add_idea("夜间模式下的图表配色", "oura")
-store.add_idea("Use the RSS summary as the meta description", "blog")
 
 
-async def main():
-    a = app.WatchApp(interval=60)
-    async with a.run_test(size=(118, 30)) as pilot:
-        await pilot.pause(0.3)
-        out = ROOT / "docs"
-        name = a.save_screenshot("watch.svg", str(out))
-    svg = Path(name).read_text("utf-8")
-    # Wide (CJK) glyphs: squeeze each run into its cells so viewers without the font don't overlap them.
-    svg = re.sub(r"textLength=", 'lengthAdjust="spacingAndGlyphs" textLength=', svg)
-    Path(name).write_text(svg, "utf-8")
-    print(name)
+def seed():
+    from wherewasi import hooks, store
+    samples = [
+        ("notify", "改进通知设置", "已改成只在需要你时提醒。普通回合结束不再通知。"),
+        ("choice", "选择通知去重方案", "已比较两个方案。\n请选择下一步方案：\n1. 按会话和问题去重\n2. 只限制提醒频率"),
+        ("fallback", "Inspect configuration precedence", "Configuration is read from the file, then environment overrides apply."),
+    ]
+    for tid, prompt, reply in samples:
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": tid, "cwd": "/demo/wherewasi",
+                            "input-messages": [prompt], "last-assistant-message": reply})
+        age = 180 if tid == "choice" else 70
+        store.update_session("codex:" + tid, {"activity_at": time.time() - age, "status_since": time.time() - age})
+    store.update_session("codex:fallback", {"card": {}, "card_source": "unavailable"})
+    hooks.handle_claude({"hook_event_name": "UserPromptSubmit", "session_id": "ui", "cwd": "/demo/wherewasi",
+                         "prompt": "调整中英文窄屏布局"})
 
 
-asyncio.run(main())
+async def render():
+    from wherewasi.app import WatchApp
+    out = ROOT / "docs"
+    for filename, size, details in (("watch.svg", (118, 34), False),
+                                    ("watch-reply.svg", (118, 34), False),
+                                    ("watch-narrow.svg", (48, 32), False),
+                                    ("watch-details.svg", (118, 34), True)):
+        app = WatchApp(interval=60)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            if filename == "watch-reply.svg":
+                app.inbox.select("codex:notify")
+                await pilot.pause()
+            if details:
+                await pilot.press("d")
+                await pilot.pause()
+            name = app.save_screenshot(filename, str(out))
+        svg = Path(name).read_text("utf-8")
+        svg = re.sub(r"textLength=", 'lengthAdjust="spacingAndGlyphs" textLength=', svg)
+        Path(name).write_text(svg, "utf-8")
+        print(name)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as state:
+        os.environ.update(WWI_HOME=state, WWI_SYNC="1", WWI_SUMMARIZER="heuristic", WWI_NOTIFY="off", WWI_NO_TERM="1")
+        os.environ.pop("NO_COLOR", None)
+        os.environ["FORCE_COLOR"] = "1"
+        seed()
+        asyncio.run(render())

@@ -283,8 +283,10 @@ def focus(sess: dict):
     """Bring the agent's terminal forward. Returns (ok, where-or-why)."""
     term = sess.get("term") or {}
     if not term:
-        return False, "no terminal recorded yet (it is recorded the next time the agent runs a hook)"
+        return False, "未记录会话终端，无法跳转。请先手动返回原会话；桌面聊天目前没有定位支持。"
     tty = term.get("tty", "")
+    if not any(term.get(k) for k in ("tty", "tmux_pane", "iterm", "wezterm_pane", "kitty_window", "vscode")):
+        return False, "只记录了终端应用名，没有标签页或 pane 位置，无法定位原会话。请手动切回；桌面聊天目前不支持跳转。"
     done = []
 
     base = tmux_pane_alive(term) if term.get("tmux_pane") else None
@@ -329,7 +331,9 @@ def focus(sess: dict):
         if outer == "tmux":
             outer = ""
         if outer and _activate_app(outer):
-            return True, " → ".join(done + [f"{_APP_NAMES[outer]} (pick the tab yourself)"])
+            if done:
+                return True, " → ".join(done + [_APP_NAMES[outer]])
+            return False, f"已打开 {_APP_NAMES[outer]}，但未定位到原会话标签页，请手动选择。原标签页可能已关闭或未授权自动化。"
 
     if done:
         return True, " → ".join(done)
