@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import re
 import json
 import os
 from pathlib import Path
@@ -70,6 +71,55 @@ def register(name, directory):
         else:
             c.execute('INSERT INTO projects VALUES(?,?,?)', (pid, name.strip()[:80], path))
     return pid
+
+
+PROJECT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+
+
+def project_root():
+    """Where the panel may create new projects, set only on this machine (`wwi remote project-root`).
+    None: creating projects from the browser is off."""
+    try:
+        value = (root() / 'project_root').read_text().strip()
+    except OSError:
+        return None
+    path = Path(value)
+    return path if path.is_absolute() and path.is_dir() else None
+
+
+def set_project_root(directory):
+    path = root() / 'project_root'
+    if directory is None:
+        path.unlink(missing_ok=True)
+        return None
+    resolved = Path(directory).expanduser().resolve(strict=True)
+    if not resolved.is_dir() or resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise ValueError('需要一个专门放项目的目录（不能是根目录或家目录）')
+    path.write_text(str(resolved) + '\n')
+    return resolved
+
+
+def create_project(name):
+    """A new empty git repo named name, directly under the project root, registered for tasks.
+    Never adopts a folder that already exists, unless it is the very one this created (a retried request)."""
+    base = project_root()
+    if base is None:
+        raise ValueError('本机没有开启新建项目；在本机运行 wwi remote project-root 目录')
+    if not isinstance(name, str) or not PROJECT_NAME.fullmatch(name):
+        raise ValueError('项目名只能用字母、数字、- 和 _，以字母或数字开头，最多 64 个字符')
+    path = base / name
+    try:
+        path.mkdir(mode=0o755)
+    except FileExistsError:
+        with db() as c:
+            found = c.execute('SELECT id,name FROM projects WHERE path=?', (str(path.resolve()),)).fetchone()
+        if found and found['name'] == name:
+            return found['id']
+        raise Conflict('同名目录已存在；为避免误用已有文件，不会登记它')
+    # A repo from the start: agents' changes can be reviewed and undone, and Codex runs in it without extra flags.
+    subprocess.run(['git', 'init', '-q'], cwd=path, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=20, check=False)
+    return register(name, path)
 
 
 def token():
@@ -149,6 +199,7 @@ def submit(data):
 def snapshot():
     with db() as c:
         projects = [dict(r) for r in c.execute('SELECT id,name FROM projects ORDER BY name')]
+        can_create = project_root() is not None  # never the path itself
         tasks = [dict(r) for r in c.execute('SELECT t.*,p.name projectName FROM tasks t JOIN projects p ON p.id=t.project ORDER BY updated DESC')]
         commands = [dict(r) for r in c.execute('SELECT id,task,kind,state,created FROM commands ORDER BY created DESC LIMIT 100')]
     for task in tasks:
@@ -160,7 +211,8 @@ def snapshot():
     from .desktop import snapshot as local_snapshot
     watched = [{k: s[k] for k in ('id', 'title', 'project', 'agent', 'status', 'time', 'progress', 'reply', 'action')}
                for s in local_snapshot()['cards']]
-    return {'projects': projects, 'tasks': tasks, 'watched': watched, 'commands': commands, 'time': time.time()}
+    return {'projects': projects, 'canCreateProjects': can_create, 'tasks': tasks, 'watched': watched,
+            'commands': commands, 'time': time.time()}
 
 
 def agent_argv(task):
@@ -423,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        if self.path != '/api/command':
+        if self.path not in ('/api/command', '/api/project'):
             self.send(404, {'error': '不存在'})
             return
         try:
@@ -431,7 +483,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 40000:
                 raise ValueError('请求过大或为空')
             self.connection.settimeout(5)
-            result = submit(json.loads(self.rfile.read(size)))
+            data = json.loads(self.rfile.read(size))
+            if self.path == '/api/project':
+                if not isinstance(data, dict):
+                    raise ValueError('需要 JSON 对象')
+                result = {'project': create_project(data.get('name'))}
+            else:
+                result = submit(data)
             self.send(200, result)
         except Conflict as exc:
             self.send(409, {'error': str(exc)})
@@ -468,11 +526,21 @@ def main(argv=None):
     p = sub.add_parser('add-project'); p.add_argument('name'); p.add_argument('path')
     sub.add_parser('token')
     p = sub.add_parser('serve'); p.add_argument('--port', type=int, default=8765); p.add_argument('--origin')
+    p = sub.add_parser('project-root', help='let the panel create new projects in this folder; --off disables it')
+    p.add_argument('path', nargs='?'); p.add_argument('--off', action='store_true')
     p = sub.add_parser('_worker'); p.add_argument('task')
     p = sub.add_parser('close-task', help='local recovery; refuses while a process holds the lock'); p.add_argument('task')
     args = parser.parse_args(argv)
     if args.action == 'add-project':
         print(register(args.name, args.path))
+    elif args.action == 'project-root':
+        if args.off:
+            set_project_root(None)
+            print('已关闭面板新建项目')
+        elif args.path:
+            print(f'面板可在 {set_project_root(args.path)} 下新建项目')
+        else:
+            print(project_root() or '未开启；用 wwi remote project-root 目录 开启')
     elif args.action == 'token':
         print(token())
     elif args.action == '_worker':
