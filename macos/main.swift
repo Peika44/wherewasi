@@ -155,6 +155,8 @@ struct SessionTile: View {
             }
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white).cornerRadius(14)
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+            .onTapGesture { model.selected = card }  // anywhere on the card opens its details; its buttons still win
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(card.hasAction ? statusTint(card.status).opacity(0.30) : ink.opacity(0.08), lineWidth: 1))
     }
 }
@@ -259,6 +261,7 @@ struct InboxView: View {
             HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text("\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
                 .font(.system(size: 12, weight: model.filter == status ? .semibold : .regular))
                 .padding(11).background(model.filter == status ? Color.white.opacity(0.85) : Color.clear).cornerRadius(8)
+                .contentShape(RoundedRectangle(cornerRadius: 8))  // the whole row is clickable, not just its text
         }.buttonStyle(.plain)
     }
 }
