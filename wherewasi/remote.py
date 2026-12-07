@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import signal
 import sqlite3
 import subprocess
@@ -288,6 +289,20 @@ def codex_limit():
     return None
 
 
+def where_note():
+    """Said before every prompt: which machine the agent is on. A project's notes often say "edit on the laptop,
+    build on the mini"; an agent started here then ssh-es into the very machine it runs on."""
+    names = [socket.gethostname()]
+    try:
+        out = subprocess.run(['tailscale', 'ip', '-4'], capture_output=True, text=True, timeout=5).stdout.split()
+        names += [ip for ip in out if ip.count('.') == 3][:2]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (f"[wherewasi 面板] 这个会话运行在 {' / '.join(n for n in names if n)} 本机，由手机或浏览器上的 wherewasi 任务面板启动。"
+            "命令直接在这台电脑上执行：不要 ssh 或 rsync 到这台电脑自己；项目里写给另一台电脑、用来同步或远程构建到这里的脚本，"
+            "在这里改为直接运行它们对应的本地命令。\n\n")
+
+
 def stderr_tail(data: bytes, limit=300) -> str:
     """The end of what the agent printed to stderr, one line, for the task's error: why it stopped."""
     text = ' '.join(data.decode('utf-8', 'replace').split())
@@ -420,7 +435,7 @@ def _worker(tid, argv_factory, project_lock):
             reader.start()
             err_reader = threading.Thread(target=read_errors, daemon=True)
             err_reader.start()
-            process.stdin.write(command['prompt'].encode())
+            process.stdin.write((where_note() + command['prompt']).encode())
             process.stdin.close()
             while process.poll() is None:
                 with db() as c:

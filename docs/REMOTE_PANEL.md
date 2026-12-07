@@ -69,6 +69,8 @@ Agent 异常退出时，任务错误会附上它 stderr 的结尾，方便判断
 没有开启 bypass / dangerously-skip-permissions。Claude 的已有工具授权仍遵循 CLI 自身设置。
 非交互模式下权限请求可能被拒绝或停住；第一版没有远程批准权限按钮，必要时停止并在本机处理。
 
+每条 prompt 前会加一段固定说明，告诉 agent 它运行在哪台电脑（主机名和 Tailscale IPv4）上、命令直接在本机执行，
+避免它照项目里“在笔记本上改、到 mini 上构建”的说明去 ssh 自己。
 prompt 经标准输入传给固定的 agent 命令；无 shell=True、send-keys 或命令退出后落到 shell 的输入通道。
 SQLite 事务防止重复接受；同一 requestId + 相同内容返回原结果，不同内容会拒绝。
 前端网络结果未知时，重试同一内容使用原编号；不要把“已保存”误认为“agent 已执行”。
