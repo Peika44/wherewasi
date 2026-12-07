@@ -27,7 +27,7 @@ def dispatch_demo():
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(prefix='wwi-preview-') as tmp:
         os.environ['WWI_HOME']=tmp
-        remote.register('Open Oura · 模拟项目',tmp)
+        remote.register('菜园记录 · 模拟项目',tmp)
         (remote.root()/'token').write_text('local-preview-only')
         remote.dispatch=dispatch_demo
         print('仅模拟任务；临时密钥：local-preview-only',flush=True)
