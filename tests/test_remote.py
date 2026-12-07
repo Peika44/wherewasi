@@ -108,7 +108,8 @@ class Remote(unittest.TestCase):
         args=remote.agent_argv(dict(agent='codex',session='abc'))
         self.assertIn('resume',args);self.assertEqual(args[-1],'-')
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
-        args=remote.agent_argv(dict(agent='claude',session='abc'))
+        with patch.object(remote,'_ASK_MODE','manual'):  # as if Claude Code 2.x is installed, whatever this machine has
+            args=remote.agent_argv(dict(agent='claude',session='abc'))
         self.assertIn('manual',args);self.assertNotIn('--dangerously-skip-permissions',args)
 
     def test_permission_failure_and_reply_parser(self):
