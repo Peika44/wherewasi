@@ -8,7 +8,7 @@
 
 ## 范围
 1. 服务端通过本机 `codex app-server` 的 `account/rateLimits/read` 读实时额度（只读，不消耗用量）：
-   后台线程拉取，最多每 60 秒一次，`/api/state` 不等它；结果存到 `remote/codex-live.json`。
+   后台线程拉取，最多每 60 秒一次，`/api/snapshot` 不等它；结果存到 `remote/codex-live.json`。
 2. `codex_status` 在三个来源里取最新的：实时读数、会话日志、"已达上限"记录。实时读数比上限记录新时，上限记录不再显示。
 3. 前端：每个窗口显示"剩余 N%（几点重置）"；数据里的重置时间已过时显示"剩余 100%（已重置）"，不再只写"已重置"。
 

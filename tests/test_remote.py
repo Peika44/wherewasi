@@ -239,10 +239,40 @@ class Remote(unittest.TestCase):
             started = time.time()
             self.assertIsNone(remote.read_codex_live(timeout=1))
             self.assertLess(time.time() - started, 10)
-        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', 'import time; time.sleep(60)']):
+        with patch.multiple(remote, CODEX_APP_SERVER=[sys.executable, '-c', 'import time; time.sleep(60)'],
+                            CODEX_LIVE_TIMEOUT=1):
             started = time.time(); remote._codex_live_started = 0.0
             remote.snapshot()  # the request never waits for Codex
             self.assertLess(time.time() - started, 5)
+            remote._codex_live_thread.join(30)  # done before the real `codex` is back in place
+            self.assertFalse(remote._codex_live_thread.is_alive())
+
+    def test_codex_live_timeout_kills_a_wrappers_children(self):
+        wrapper = ('import subprocess,sys,time; subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"]);'
+                   'time.sleep(60)')  # the child inherits stdout
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', wrapper]):
+            started = time.time()
+            self.assertIsNone(remote.read_codex_live(timeout=1))
+            self.assertLess(time.time() - started, 10)
+
+    def test_codex_windows_without_a_usable_percent_are_dropped(self):
+        self.assertEqual(remote.codex_windows({'primary': {'usedPercent': True, 'resetsAt': 9},
+                                               'secondary': {'resetsAt': 9}}, 'usedPercent', 'x', 'resetsAt'), {})
+        (remote.root() / 'codex-live.json').write_text(json.dumps({'primary': {'used_percent': 5, 'secret': 1},
+                                                                   'at': 'later', 'extra': 1}))
+        self.assertIsNone(remote.codex_status())  # a broken cache is ignored, not an error
+        (remote.root() / 'codex-live.json').write_text(json.dumps({'primary': {'used_percent': 5, 'secret': 1},
+                                                                   'at': 50, 'extra': 1}))
+        self.assertEqual(remote.codex_status(), {'primary': {'used_percent': 5}, 'at': 50})
+
+    def test_codex_log_numbers_are_dated_by_their_line_not_the_file(self):
+        log = self.path / 'codex' / 'sessions' / '2026' / '12' / '07' / 'r.jsonl'
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({'timestamp': '2026-12-07T08:00:00.000Z', 'payload': {'rate_limits': {
+            'primary': {'used_percent': 92, 'resets_at': 1}}}}) + '\n' + json.dumps({'timestamp': 'x', 'payload': {}}) + '\n')
+        status = remote.codex_limit()
+        self.assertEqual(status['primary']['used_percent'], 92)
+        self.assertAlmostEqual(status['at'], 1796630400, delta=1)
 
     def test_codex_failure_says_why(self):
         limit = "You've hit your usage limit. Try again at Dec 7th, 2026 12:18 AM."
