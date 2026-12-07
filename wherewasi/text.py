@@ -137,12 +137,18 @@ def cap_recent(recent, limit: int = MAX_RECENT_CHARS):
     return list(reversed(out))
 
 
-_ASK = re.compile(
-    r"(要不要|是否|需要你|请确认|你想|你希望|你更|选哪|哪一个|哪种|还是|可以吗|"
-    r"would you|should i|do you want|want me to|which (one|option)|let me know|"
-    r"can you confirm|please confirm|shall i)",
-    re.I,
-)
+# Recognize a request with an action and an addressee/choice, never a bare
+# question mark or a mention of "needs you" inside a completion statement.
+_REQUEST = re.compile(
+    r"^(?:请(?:你)?(?:选择|确认|提供|输入|授权|批准|允许|告诉我)|"
+    r"需要你(?:选择|确认|提供|输入|授权|批准)|"
+    r"(?:下一步)?(?:要不要|是否要|你想|你希望|你更倾向|你选|选哪|(?:那)?先改哪个)|"
+    r"(?:please\s+)?(?:choose|select|confirm|provide|enter|approve|authorize)\b|"
+    r"(?:can|could|would) you (?:please )?(?:choose|select|confirm|provide|enter|approve|authorize)\b|"
+    r"(?:should I|shall I|do you want me to|would you like me to)\b|"
+    r"(?:Claude|Codex) needs your permission to\b)", re.I)
+
+
 _OPTION = re.compile(r"^\s*(?:[-*•]|\d+[.)、]|[A-Da-d][.)、])\s+(.+)$")
 
 
@@ -153,9 +159,13 @@ def find_question(text: str):
         line = strip_md(lines[i])
         if not line:
             continue
-        if line.endswith(("?", "？")):
-            return trunc(line, 220), i
-        if _ASK.search(line) and len(line) < 200 and not _OPTION.match(lines[i]):
+        if lines[i].lstrip().startswith((">", "`")):
+            continue
+        request = _REQUEST.search(line)
+        # A question followed by concrete alternatives is an explicit choice.
+        choice = (line.endswith(("?", "？", ":", "：")) and len(find_options(text, i)) >= 2
+                  and bool(re.search(r"你|要不要|有没有|是否|选|哪|\b(?:you|which|choose|select)\b", line, re.I)))
+        if len(line) < 240 and (request or choice) and not _OPTION.match(lines[i]):
             return trunc(line, 220), i
     return "", -1
 
@@ -191,6 +201,8 @@ def heuristic_card(goal: str, recent) -> dict:
     options = find_options(last_asst, qi)
 
     done = first_meaningful_line(last_asst)
+    if question and done == question:
+        done = ""
     if not done and tools:
         done = "; ".join(tools[-3:])
     return {

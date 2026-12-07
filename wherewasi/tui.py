@@ -12,10 +12,10 @@ import subprocess
 import sys
 from contextlib import redirect_stdout
 
-from . import cli, focus, store
+from . import cli, focus, store, semantics
 from .text import clip, display_width, fit, trunc
 
-HELP = "↑↓ 选择 · ⏎ 跳过去 · 空格 卡片 · i 记想法 · a 全部 · q 退出"
+HELP = "↑↓ 选择 · ⏎ 返回会话 · d 详情 · 空格 卡片 · i 记想法 · a 全部 · q 退出"
 
 
 # ---------------------------------------------------------------- pure parts (tested)
@@ -33,10 +33,8 @@ def row_parts(i, st, sess, width, proj_w=16):
     """(number, status word, the rest) of one list row, the same columns as `wwi ls`, width display cells."""
     word = cli.LABEL.get(st, st)
     pre = f"{i:>2}  "
-    head = " " * max(0, 10 - display_width(word)) + f"{cli.ago(sess.get('status_since')):>4}  " \
-        f"{sess.get('agent', '?'):<7}{fit(sess.get('project', '?'), proj_w)} "
-    used = display_width(pre + word + head)
-    return pre, word, head + fit(cli.next_line(st, sess), max(0, width - used))
+    head = " · " + semantics.task_title(sess)
+    return pre, word, fit(head, max(0, width - display_width(pre + word)))
 
 
 def row_text(i, st, sess, width, proj_w=16) -> str:
@@ -55,10 +53,10 @@ def layout(h, n_rows, sel_index, extra=0):
     return shown, top, max(0, room - shown)
 
 
-def card_lines(sess) -> list:
+def card_lines(sess, details=False) -> list:
     buf = io.StringIO()
     with redirect_stdout(buf):  # not a tty: no colours, no escape codes
-        cli.cmd_show(type("A", (), {"target": sess["key"]})())
+        cli.cmd_show(type("A", (), {"target": sess["key"], "details": details})())
     return buf.getvalue().splitlines()
 
 
@@ -84,6 +82,7 @@ class Panel:
         self.card = None  # lines of the full card, when space opened it
         self.typing = None  # the idea being typed
         self.rows = []
+        self.details = False
         curses.curs_set(0)
         scr.keypad(True)
         scr.timeout(int(interval * 1000))
@@ -179,7 +178,8 @@ class Panel:
         elif self.message:
             bottom = [(" " + self.message, 0)]
 
-        if self.card is not None:
+        if self.card is not None and self.selected()[1]:
+            self.card = card_lines(self.selected()[1], self.details)
             for y, line in enumerate(self.card[: max(0, h - 3 - len(bottom))], 2):
                 self.put(y, 1, line, c.A_BOLD if y == 2 else 0)
         elif not self.rows:
@@ -193,29 +193,34 @@ class Panel:
         self.scr.refresh()
 
     def draw_list(self, h, w, extra):
-        proj_w = cli.project_width(self.rows)
-        self.put(1, 2, cli.ls_header(proj_w), self.grey)
         sel_i = [s["key"] for _, s in self.rows].index(self.sel)
-        shown, top, left = layout(h, len(self.rows), sel_i, extra)
-        for y, i in enumerate(range(top, top + shown), 2):
-            st, sess = self.rows[i]
-            mine = i == sel_i
-            base = self.sel_attr if mine else 0
-            pre, word, rest = row_parts(i + 1, st, sess, w - 3, proj_w)
-            self.put(y, 0, "▶ " if mine else "  ", base)
-            x = 2
-            self.put(y, x, pre, base)
-            x += display_width(pre)
-            self.put(y, x, word, (self.sel_status if mine else self.status).get(st, base), display_width(word))
-            x += display_width(word)
-            self.put(y, x, rest, base)
-        if left >= 2:  # preview of the selected session's card; it is the first thing to go when space runs out
-            y = 2 + shown
+        # Build grouped display lines while keeping selection tied to session keys.
+        entries = []
+        selected_line = 0
+        for group, states in semantics.GROUPS:
+            members = [(i, st, sess) for i, (st, sess) in enumerate(self.rows) if st in states]
+            if not members:
+                continue
+            entries.append((group, self.grey))
+            for i, st, sess in members:
+                mine = i == sel_i
+                if mine:
+                    selected_line = len(entries)
+                attr = self.sel_attr if mine else 0
+                entries.append((("▶ " if mine else "  ") + f"{i + 1} " + semantics.task_title(sess), attr))
+                entries.append(("    " + cli.LABEL[st] + " · " + cli.next_line(st, sess), self.status.get(st, attr)))
+                entries.append(("    " + f"{sess.get('project', '?')} · {sess.get('agent', '?')} · "
+                                + cli.time_label(st, sess), self.grey))
+        room = max(1, h - 3 - extra)
+        list_room = min(len(entries), max(4, room // 2)) if room >= 12 else room
+        top = max(0, min(selected_line - 1, len(entries) - list_room))
+        for n, (line, attr) in enumerate(entries[top:top + list_room], 1):
+            self.put(n, 0, line, attr)
+        y = 1 + list_room
+        if room - list_room >= 2:
             self.put(y, 0, "─" * (w - 1), self.grey)
-            lines = card_lines(self.rows[sel_i][1])
-            for n, line in enumerate(lines[: left - 1]):
-                grey = n == 1 or line.startswith("card:")
-                self.put(y + 1 + n, 1, line, self.c.A_BOLD if n == 0 else (self.grey if grey else 0))
+            for n, line in enumerate(card_lines(self.rows[sel_i][1], self.details)[:room - list_room - 1]):
+                self.put(y + 1 + n, 1, line)
 
     def jump(self, sess):
         if not sess:
@@ -250,6 +255,11 @@ class Panel:
         if self.typing is not None:
             self.key_typing(k)
             return True
+        if k == "d":
+            self.details = not self.details
+            if self.card is not None:
+                self.card = card_lines(self.selected()[1], self.details)
+            return True
         if k == "i":
             self.typing = ""
             return True
@@ -272,7 +282,7 @@ class Panel:
             self.sel = self.rows[int(k) - 1][1]["key"]
             self.jump(self.selected()[1])
         elif k == " " and self.selected()[1]:
-            self.card = card_lines(self.selected()[1])
+            self.card = card_lines(self.selected()[1], self.details)
         elif k == "a":
             self.show_all = not self.show_all
         return True

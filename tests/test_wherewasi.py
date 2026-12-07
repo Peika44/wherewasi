@@ -154,7 +154,7 @@ class Summarizer(Base):
                                                    "input-messages": ["x"], "last-assistant-message": "Should I continue?"})])
         sess = store.get_session("codex:t9")
         self.assertEqual(sess["card_source"], "anthropic")
-        self.assertEqual(sess["status"], "idle")
+        self.assertEqual(sess["status"], "needs_you")  # source request is still unresolved
 
 
 class Install(Base):
@@ -252,12 +252,12 @@ class Cli(Base):
         with redirect_stdout(io.StringIO()) as out:
             cli.main(["ls"])
         lines = out.getvalue().splitlines()
-        self.assertIn("WAITING", lines[1])
-        self.assertIn("oura", lines[1])
-        self.assertIn("RUNNING", lines[2])
+        self.assertIn("需处理", lines[2])
+        self.assertIn("oura", lines[3])
+        self.assertIn("进行中", out.getvalue())
         with redirect_stdout(io.StringIO()) as out:
             cli.main(["show", "1"])
-        self.assertIn("要你决定", out.getvalue())
+        self.assertIn("需要你做", out.getvalue())
 
     def test_note_uses_cwd(self):
         cwd = os.getcwd()
@@ -346,7 +346,7 @@ class Panel(Base):
         cli.main(["hook", "codex", json.dumps({"type": "agent-turn-complete", "thread-id": "aa", "cwd": "/p/oura",
                                                "input-messages": ["加睡眠目标"], "last-assistant-message": "要不要先做？"})])
         sess = store.get_session("codex:aa")
-        self.assertTrue(any("要你决定" in line for line in tui.card_lines(sess)))
+        self.assertTrue(any("需要你做" in line for line in tui.card_lines(sess)))
         idea = tui.save_idea("  周总结加咖啡因  ", sess)
         self.assertEqual((idea["project"], idea["text"], idea["session"]), ("oura", "周总结加咖啡因", "codex:aa"))
         self.assertIsNone(tui.save_idea("   ", sess))
@@ -373,7 +373,7 @@ class SessionEnd(Base):
         self.assertEqual((rc, out), (0, ""))
         self.assertEqual(store.get_session("claude:s1")["status"], "ended")
         self.assertNotIn("oura", ls_output())
-        self.assertIn("ENDED", ls_output("-a"))
+        self.assertIn("会话结束", ls_output("-a"))
         self.assertEqual([s["key"] for _, s in cli.inbox(True)], ["claude:s1"])
         self.assertEqual(cli.inbox(False), [])
         hooks.work("claude:s1", 1, False, delay=0)  # a card worker that finishes late does not revive it
@@ -532,36 +532,27 @@ class CursesPanel(Base):
     def test_header_list_preview_and_hints(self):
         panel, scr = self.draw(24, 90)
         lines = [scr.line(y) for y in range(24)]
-        self.assertTrue(lines[1].lstrip().startswith("#  STATUS"))
-        self.assertIn("睡眠追踪", lines[2])
-        self.assertIn("web", lines[3])
-        self.assertTrue(lines[4].startswith("─"))
-        self.assertTrue(any("要你决定" in l for l in lines[5:]))
-        self.assertEqual(lines[23].strip(), tui.HELP)
-        # columns line up whatever the project name's width
-        col = [text.display_width(l[: l.index("codex")]) for l in lines[2:4]]
-        self.assertEqual(col[0], col[1])
-        self.assertEqual(text.display_width(lines[1][: lines[1].index("AGENT")]), col[0])
+        self.assertEqual(lines[1].strip(), "需要你处理")
+        self.assertIn("加睡眠目标", lines[2])
+        self.assertIn("需处理", lines[3])
+        self.assertIn("睡眠追踪", lines[4])
+        self.assertTrue(any("可查看" in line for line in lines))
+        self.assertTrue(any("需要你做" in line for line in lines))
+        self.assertIn("返回会话", lines[23])
 
-    def test_status_colour_only_in_status_column(self):
+    def test_status_colour_is_separate_from_task_title(self):
         panel, scr = self.draw(24, 90)
-        (st0, _), (st1, _) = panel.rows
-        start = 2 + 4  # marker, then "NN  "
-        w0, w1 = start + len(cli.LABEL[st0]), start + len(cli.LABEL[st1])
-        self.assertEqual(scr.attrs(2, start, w0), {panel.sel_status[st0]})
-        self.assertEqual(scr.attrs(3, start, w1), {panel.status[st1]})
-        self.assertEqual(scr.attrs(2, 0, start) | scr.attrs(2, w0, 80), {panel.sel_attr})  # the rest: grey bar, no red
-        self.assertEqual(scr.attrs(3, w1, 80), {0})
-        self.assertNotEqual(panel.sel_status[st0], panel.status[st0])
+        self.assertEqual(scr.attrs(2, 0, 30), {panel.sel_attr})
+        self.assertEqual(scr.attrs(3, 0, 30), {panel.status["needs_you"]})
 
-    def test_short_terminal_cuts_the_preview_not_the_list(self):
+    def test_short_terminal_keeps_selected_task_and_jump_hint(self):
         panel, scr = self.draw(7, 60)
-        self.assertIn("睡眠追踪", scr.line(2))
-        self.assertIn("web", scr.line(3))
-        self.assertEqual(scr.line(6).strip(), text.clip(" " + tui.HELP, 59).strip())
-        self.assertEqual(tui.layout(5, 2, 0), (2, 0, 0))
-        self.assertEqual(tui.layout(4, 5, 4), (1, 4, 0))
-        self.assertEqual(tui.layout(30, 2, 1, extra=1), (2, 0, 24))
+        self.assertIn("加睡眠目标", scr.line(2))
+        self.assertIn("睡眠追踪", scr.line(4))
+        self.assertIn("返回会话", scr.line(6))
+        panel.key("j")
+        panel.draw()
+        self.assertTrue(any("web" in scr.line(y) for y in range(6)))
 
     def test_clip_counts_wide_characters(self):
         self.assertEqual(text.display_width(text.clip("睡眠追踪 abc", 6)), 6)

@@ -69,7 +69,7 @@ def update_session(key, fields=None, defaults=None, incr_turn=False, if_turn=Non
     with locked():
         sessions = load_sessions()
         sess = sessions.get(key)
-        if if_turn is not None and (sess is None or sess.get("turn", 0) != if_turn):
+        if if_turn is not None and (sess is None or sess.get("turn", 0) != if_turn or sess.get("status") == "ended"):
             return None
         if sess is None:
             sess = {"key": key, "created": time.time(), "turn": 0}

@@ -29,14 +29,13 @@ class Reliability(unittest.TestCase):
             store.save_config({"summarizer": "auto"})
             self.assertEqual(summarize.pick_backend(store.load_config()), "anthropic")
 
-    def test_model_discovered_wait_notifies_once(self):
+    def test_model_cannot_invent_wait(self):
         self.session()
         card = {"goal": "Implement", "done": "", "blocked": "", "decide": "Choose deployment target", "options": []}
         with patch.object(hooks, "summarize", return_value=(card, "fake")), patch.object(notify, "send") as send:
             hooks.work("codex:test", 0, True, delay=0)
-        self.assertEqual(store.get_session("codex:test")["status"], "needs_you")
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[1], "Choose deployment target")
+        self.assertEqual(store.get_session("codex:test")["status"], "idle")
+        send.assert_not_called()
 
     def test_model_rephrasing_does_not_notify_twice(self):
         self.session("Should I deploy?")

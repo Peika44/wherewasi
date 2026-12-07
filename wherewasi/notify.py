@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.request
 
-from . import focus, store
+from . import focus, store, semantics
 from .text import has_cjk, trunc
 
 PUSH_GAP = 60  # seconds between two pushes for one session
@@ -66,15 +66,17 @@ def for_session(sess: dict, in_hook: bool = False) -> None:
     """Tell every configured backend. in_hook: we're inside an agent's hook, so nothing may wait on the network."""
     cfg = store.load_config()
     mode = cfg.get("notify", "all")
-    status = sess.get("status")
+    status = semantics.status(sess)
+    if status not in ("needs_you", "idle"):
+        return
     if mode == "off" or (mode == "needs_you" and status != "needs_you"):
         return
     backends = cfg.get("notify_backends") or ["desktop"]
     if "desktop" in backends:
         card = sess.get("card") or {}
-        label = "needs you" if status == "needs_you" else "your turn"
+        label = "needs you" if status == "needs_you" else "new reply"
         title = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {label}"
-        body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or "finished a turn"
+        body = semantics.action(sess)[0] or card.get("done") or "finished a turn"
         send(title, body, sess.get("key", ""))
     if "ntfy" in backends and cfg.get("ntfy_topic"):
         if in_hook and not os.environ.get("WWI_SYNC"):
@@ -97,16 +99,16 @@ def push_later(key: str) -> None:
 def push_message(sess: dict, detail: str = "minimal"):
     """(title, body). minimal never includes anything the agent or you wrote."""
     card = sess.get("card") or {}
-    status = sess.get("status")
+    status = semantics.status(sess)
     zh = has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or ""))
     if status == "needs_you":
         label = "在等你" if zh else "needs you"
     else:
-        label = "轮到你了" if zh else "your turn"
+        label = "有新回复" if zh else "new reply"
     line = f"{sess.get('project', '?')} · {sess.get('agent', '?')} {label}"
     if detail != "full":
         return "wherewasi", line
-    body = card.get("decide") or sess.get("waiting_reason") or card.get("done") or line
+    body = semantics.action(sess)[0] or card.get("done") or line
     opts = card.get("options") or []
     if card.get("decide") and opts:
         body += "\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(opts, 1))
@@ -146,7 +148,7 @@ def push_session(sess: dict, cfg=None) -> bool:
         cfg = cfg or store.load_config()
         if not sess or not cfg.get("ntfy_topic"):
             return False
-        status = sess.get("status")
+        status = semantics.status(sess)
         if status not in ("needs_you", "idle"):
             return False
         decide = (sess.get("card") or {}).get("decide") or sess.get("waiting_reason") or ""
