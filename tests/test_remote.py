@@ -265,6 +265,44 @@ class Remote(unittest.TestCase):
                                                                    'at': 50, 'extra': 1}))
         self.assertEqual(remote.codex_status(), {'primary': {'used_percent': 5}, 'at': 50})
 
+    def test_codex_live_deadline_holds_when_a_child_escapes_the_group(self):
+        wrapper = ('import subprocess,sys,time; subprocess.Popen([sys.executable,"-c","import time; time.sleep(8)"],'
+                   'start_new_session=True); time.sleep(60)')
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', wrapper]):
+            started = time.time()
+            self.assertIsNone(remote.read_codex_live(timeout=1))
+            self.assertLess(time.time() - started, 5)
+
+    def test_codex_live_asks_only_after_initialize_answers(self):
+        strict = ("import sys,json\nready=False\n"
+                  "for line in sys.stdin:\n"
+                  "    m=json.loads(line)\n"
+                  "    if m.get('id')==1: print(json.dumps({'id':1,'result':{}}),flush=True); continue\n"
+                  "    if m.get('method')=='initialized': ready=True; continue\n"
+                  "    if m.get('id')==2 and ready: print(json.dumps({'id':2,'result':{'rateLimits':{'primary':"
+                  "{'usedPercent':7}}}}),flush=True)\n")
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', strict]):
+            self.assertEqual(remote.read_codex_live(timeout=10)['primary'], {'used_percent': 7})
+        refuse = "import sys,json\nfor line in sys.stdin: print(json.dumps({'id':1,'error':{'message':'no'}}),flush=True)\n"
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', refuse]):
+            self.assertIsNone(remote.read_codex_live(timeout=5))
+
+    def test_codex_numbers_must_be_finite_percentages(self):
+        for bad in (float('nan'), float('inf'), -20, 120):
+            self.assertEqual(remote.codex_windows({'primary': {'used_percent': bad}}), {})
+        (remote.root() / 'codex-live.json').write_text('{"primary": {"used_percent": 5}, "at": NaN}')
+        self.assertIsNone(remote.codex_status())
+        json.dumps(remote.snapshot(), allow_nan=False)  # the panel's JSON stays valid
+
+    def test_codex_log_numbers_newest_across_sessions(self):
+        day = self.path / 'codex' / 'sessions' / '2026' / '12' / '07'
+        day.mkdir(parents=True)
+        line = lambda stamp, used: json.dumps({'timestamp': stamp, 'payload': {'rate_limits': {'primary': {'used_percent': used}}}})
+        (day / 'b.jsonl').write_text(line('2026-12-07T10:00:00Z', 5) + '\n')
+        (day / 'a.jsonl').write_text(line('2026-12-07T08:00:00Z', 92) + '\n{"timestamp":"2026-12-07T11:00:00Z"}\n')
+        os.utime(day / 'b.jsonl', (1, 1))  # a.jsonl changed last, but b.jsonl has the newer numbers
+        self.assertEqual(remote.codex_limit()['primary']['used_percent'], 5)
+
     def test_codex_log_numbers_are_dated_by_their_line_not_the_file(self):
         log = self.path / 'codex' / 'sessions' / '2026' / '12' / '07' / 'r.jsonl'
         log.parent.mkdir(parents=True)
