@@ -17,7 +17,8 @@ class Remote(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.env = patch.dict(os.environ, {'WWI_HOME': tmp.name, 'WWI_NOTIFY': 'off'})
+        self.env = patch.dict(os.environ, {'WWI_HOME': tmp.name, 'WWI_NOTIFY': 'off',
+                                           'CODEX_HOME': str(Path(tmp.name) / 'codex')})  # never this machine's logs
         self.env.start(); self.addCleanup(self.env.stop)
         self.path = Path(tmp.name)
         self.project = remote.register('测试项目', tmp.name)
@@ -109,7 +110,7 @@ class Remote(unittest.TestCase):
         self.assertIn('resume',args);self.assertEqual(args[-1],'-')
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
         args=remote.agent_argv(dict(agent='claude',session='abc'))
-        self.assertEqual(args[args.index('--permission-mode')+1],'acceptEdits')  # edits yes, commands still refused
+        self.assertEqual(args[args.index('--permission-mode')+1],'auto')  # Claude's own check, never a bypass
         self.assertNotIn('--dangerously-skip-permissions',args);self.assertNotIn('bypassPermissions',args)
 
     def test_permission_failure_and_reply_parser(self):
@@ -162,6 +163,25 @@ class Remote(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in base.iterdir()), ['existing', 'my-app_2'])
         remote.set_project_root(None)
         self.assertFalse(remote.snapshot()['canCreateProjects'])
+
+    def test_limits_are_the_last_reported_ones(self):
+        self.assertEqual(remote.snapshot()['limits'], {'claude': None, 'codex': None})
+        codex = self.path / 'codex' / 'sessions' / '2026' / '12' / '06'
+        codex.mkdir(parents=True)
+        rate = {'primary': {'used_percent': 23.0, 'window_minutes': 300, 'resets_at': 1795529825},
+                'secondary': {'used_percent': 16.0, 'window_minutes': 10080, 'resets_at': 1795906655}, 'plan_type': 'plus'}
+        (codex / 'rollout-a.jsonl').write_text(
+            json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits': rate}}) + '\n'
+            + json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'rate_limits': {'primary': None}}}) + '\n')
+        tid = self.create()['task']
+        with remote.db() as c:
+            c.execute("UPDATE tasks SET agent='claude' WHERE id=?", (tid,))
+        info = {'status': 'allowed', 'resetsAt': 1796629200, 'rateLimitType': 'five_hour', 'overageStatus': 'rejected', 'x': [1]}
+        remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'rate_limit_event','rate_limit_info':%r})); print(json.dumps({'type':'result','session_id':'s','result':'好'}))" % info))
+        limits = remote.snapshot()['limits']
+        self.assertEqual(limits['codex']['primary']['used_percent'], 23.0)  # the last line with numbers, not the empty one
+        self.assertEqual(limits['codex']['secondary']['window_minutes'], 10080)
+        self.assertEqual({k for k in limits['claude'] if k != 'at'}, {'status', 'resetsAt', 'rateLimitType'})  # known fields only
 
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
