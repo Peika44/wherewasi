@@ -59,7 +59,8 @@ prompt 排队期间持久化（最多 6000 字符），结束后清空队列中�
 ## 执行与权限
 
 Codex 使用 `exec --json` / `exec resume`，明确使用 `workspace-write` sandbox。
-Claude 使用 `-p --output-format stream-json --verbose --permission-mode manual` / `--resume`；Claude Code 1.x 不认识 `manual`，此时改用同样会先询问的 `default`（按 `claude --help` 判断）。
+Claude 使用 `-p --output-format stream-json --verbose --permission-mode acceptEdits` / `--resume`：项目内的文件修改自动允许（与 Codex 的 `workspace-write` 相当），
+shell 命令等其他需要授权的操作仍被拒绝；被拒绝的操作写在任务里，不算本轮失败，可以继续对话。
 Agent 异常退出时，任务错误会附上它 stderr 的结尾，方便判断原因。
 此处命令参数按本机 CLI 帮助核对；其他 CLI 版本可能不支持相同选项。
 没有开启 bypass / dangerously-skip-permissions。Claude 的已有工具授权仍遵循 CLI 自身设置。

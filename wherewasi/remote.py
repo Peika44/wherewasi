@@ -221,26 +221,12 @@ def agent_argv(task):
         if task['session']:
             args += ['resume', task['session']]
         return args + ['--json', '-']
-    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', claude_ask_mode()]
+    # acceptEdits: edits inside the project go through, as Codex's workspace-write sandbox allows; shell commands
+    # and anything else that needs approval are still refused (nobody is there to approve them). In 1.x and 2.x.
+    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']
     if task['session']:
         args += ['--resume', task['session']]
     return args
-
-
-_ASK_MODE = None
-
-
-def claude_ask_mode():
-    """The mode in which Claude asks before acting: 'manual' in Claude Code 2.x, 'default' before it
-    (1.x rejects 'manual' and exits at once). Never a mode that approves anything on its own."""
-    global _ASK_MODE
-    if _ASK_MODE is None:
-        try:
-            out = subprocess.run(['claude', '--help'], capture_output=True, text=True, timeout=20).stdout
-        except (OSError, subprocess.SubprocessError):
-            out = ''
-        _ASK_MODE = 'manual' if '"manual"' in out else 'default'
-    return _ASK_MODE
 
 
 def stderr_tail(data: bytes, limit=300) -> str:
