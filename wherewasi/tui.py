@@ -13,9 +13,14 @@ import sys
 from contextlib import redirect_stdout
 
 from . import cli, focus, store, semantics
+from .i18n import t
 from .text import clip, display_width, fit, trunc
 
 HELP = "↑↓ 选择 · ⏎ 返回会话 · d 详情 · 空格 卡片 · i 记想法 · a 全部 · q 退出"
+
+
+def help_line() -> str:
+    return HELP
 
 
 # ---------------------------------------------------------------- pure parts (tested)
@@ -29,9 +34,9 @@ def move(rows, sel_key, delta):
     return keys[max(0, min(len(keys) - 1, i + delta))]
 
 
-def row_parts(i, st, sess, width, proj_w=16):
+def row_parts(i, st, sess, width, proj_w=16, project=None):
     """(number, status word, the rest) of one list row, the same columns as `wwi ls`, width display cells."""
-    word = cli.LABEL.get(st, st)
+    word = cli.status_label(st)
     pre = f"{i:>2}  "
     head = " · " + semantics.task_title(sess)
     return pre, word, fit(head, max(0, width - display_width(pre + word)))
@@ -174,7 +179,7 @@ class Panel:
         bottom = []  # the lines above the key hints
         if self.typing is not None:
             proj = (self.selected()[1] or {}).get("project") or "inbox"
-            bottom = [(f" 💡 ({proj}) {self.typing}▏   ⏎ 保存 · esc 取消", c.A_BOLD)]
+            bottom = [(f" 💡 ({proj}) {self.typing}▏   {t('idea_keys')}", c.A_BOLD)]
         elif self.message:
             bottom = [(" " + self.message, 0)]
 
@@ -183,13 +188,13 @@ class Panel:
             for y, line in enumerate(self.card[: max(0, h - 3 - len(bottom))], 2):
                 self.put(y, 1, line, c.A_BOLD if y == 2 else 0)
         elif not self.rows:
-            self.put(2, 1, "No agent sessions yet. Use Claude Code or Codex and they show up here.")
+            self.put(2, 1, t("empty"))
         else:
             self.draw_list(h, w, len(bottom))
 
         for n, (text, attr) in enumerate(bottom):
             self.put(h - 1 - len(bottom) + n, 0, text, attr)
-        self.put(h - 1, 0, " " + HELP, self.grey)
+        self.put(h - 1, 0, " " + help_line(), self.grey)
         self.scr.refresh()
 
     def draw_list(self, h, w, extra):
@@ -240,7 +245,7 @@ class Panel:
         c = self.c
         if k in ("\n", "\r", c.KEY_ENTER):
             idea = save_idea(self.typing, self.selected()[1])
-            self.message = f"💡 #{idea['id']} saved ({idea['project']})" if idea else ""
+            self.message = t("idea_saved", id=idea["id"], project=idea["project"]) if idea else ""
             self.typing = None
         elif k in ("\x1b",):
             self.typing = None

@@ -220,6 +220,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `notify` | `WWI_NOTIFY` | `all` | Options: `all`, `needs_you`, `off`. |
 | `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
 | `ntfy_server` / `ntfy_topic` / `ntfy_token` | | `https://ntfy.sh` / – / – | The ntfy server, topic and optional access token (for a server of your own). |
+| `lang` | `WWI_LANG` | `auto` | The language of wherewasi's own words (statuses, the panel, notifications): `en`, `zh`, or `auto`, which follows your locale (`LC_ALL`, `LC_MESSAGES`, then `LANG`). Cards are always written in the language you use with the agent. |
 | `ntfy_detail` | | `minimal` | `minimal` pushes only "oura · codex needs you". `full` also sends the question and options. ntfy.sh is a public server, so the question text is sent only if you choose `full`. |
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
@@ -266,6 +267,8 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 想法会显示在卡片上。用 `wwi ideas` 查看全部想法。
 
 `wwi watch` 是一个实时面板（Textual）：左边按状态分组列出会话，右边是选中会话的卡片。上下键或鼠标选择，回车或双击跳到那个 agent 的终端，空格把卡片全屏，`i` 记想法。`wwi watch --plain` 是更轻的 curses 版本。装了 `terminal-notifier`（`brew install terminal-notifier`）的话，点通知也能直接跳过去。
+
+界面语言跟随系统 locale（依次看 `LC_ALL`、`LC_MESSAGES`、`LANG`）；想固定用中文，在 `~/.wherewasi/config.json` 里写 `"lang": "zh"`（或设环境变量 `WWI_LANG=zh`）。卡片总是用你和 agent 对话的语言。
 
 想切回某个 agent 时，用 `wwi go 1` 直接跳到它所在的终端标签页或 tmux pane；在 `wwi ls` 里点项目名也一样。
 

@@ -21,6 +21,10 @@ class Desktop(unittest.TestCase):
                                      'WWI_SUMMARIZER': 'heuristic', 'WWI_NOTIFY': 'off'})
         env.start()
         self.addCleanup(env.stop)
+        # Codex threads without a rollout are ignored as Codex Desktop/background calls; these are terminal turns.
+        terminal = patch.object(hooks, 'ignored_codex_thread', return_value=False)
+        terminal.start()
+        self.addCleanup(terminal.stop)
 
     def session(self, prompt, reply, tid='test'):
         hooks.handle_codex({'type': 'agent-turn-complete', 'thread-id': tid, 'cwd': '/demo/app',

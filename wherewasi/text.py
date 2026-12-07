@@ -272,6 +272,52 @@ def clip(s: str, width: int) -> str:
     return s + " " * max(0, width - display_width(s))
 
 
+# A line may break after any wide (CJK) character, and between words of everything else.
+_WIDE = "⺀-鿿가-힯豈-﫿︰-﹏＀-｠￠-￦"
+_NO_LINE_START = "、。，．！？：；）」』】〕》〉”’,.!?:;)]}…%"
+_WRAP_TOKEN = re.compile(rf"[{_WIDE}]\s*|[^\s{_WIDE}]+\s*")
+
+
+def wrap(s: str, width: int, max_lines: int = 0) -> list:
+    """Break text into lines of at most width display columns: at spaces for words, anywhere between CJK
+    characters. max_lines cuts it there, ending in "…"."""
+    s = " ".join((s or "").split())
+    width = max(4, width)
+    lines, toks = [], []  # toks: the words and characters on the line being filled
+
+    def flush():
+        if toks:
+            lines.append("".join(toks).rstrip())
+            toks.clear()
+
+    for tok in _WRAP_TOKEN.findall(s):
+        tw = display_width(tok.rstrip())
+        if toks and display_width(("".join(toks) + tok).rstrip()) > width and tw <= width:
+            # never start a line with 、。） and the like: take the word before it along
+            carry = ([toks.pop()] if tok[0] in _NO_LINE_START and len(toks) > 1
+                     and display_width((toks[-1] + tok).rstrip()) <= width else [])
+            flush()
+            toks.extend(carry)
+        if tw > width:  # a word longer than a whole line breaks inside
+            for ch in tok:
+                if display_width("".join(toks) + ch) > width and not ch.isspace():
+                    flush()
+                toks.append(ch)
+        else:
+            toks.append(tok)
+    flush()
+    if max_lines and len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last, lw = "", 0
+        for ch in lines[-1]:
+            if lw + char_width(ch) > width - 1:
+                break
+            last += ch
+            lw += char_width(ch)
+        lines[-1] = last.rstrip() + "…"
+    return lines
+
+
 def fit(s: str, width: int) -> str:
     """Truncate to a terminal display width, then pad to it."""
     s = " ".join((s or "").split())

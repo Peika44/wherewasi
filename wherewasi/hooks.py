@@ -8,6 +8,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -21,6 +23,39 @@ from .text import cap_recent, heuristic_card, read_claude_transcript, strip_wrap
 
 def project_name(cwd: str) -> str:
     return Path(cwd).name or cwd if cwd else "?"
+
+
+def git_branch(cwd: str) -> str:
+    """The branch checked out in the repo cwd is in, from .git/HEAD (no subprocess: hooks must be fast).
+    "" outside a repo, on a detached HEAD, or on any error."""
+    try:
+        d = Path(cwd).resolve()
+        for folder in (d, *d.parents):
+            git = folder / ".git"
+            if git.is_file():  # a worktree or submodule: "gitdir: <path>"
+                line = _small_file(git)
+                if not line.startswith("gitdir:"):
+                    return ""
+                git = (folder / line[len("gitdir:"):].strip()).resolve()
+            if git.is_dir():
+                head = _small_file(git / "HEAD")
+                prefix = "ref: refs/heads/"
+                branch = head[len(prefix):] if head.startswith(prefix) else ""
+                return branch if _BRANCH.fullmatch(branch) else ""
+    except Exception:
+        pass
+    return ""
+
+
+_BRANCH = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]{1,200}")  # what git allows, roughly; no control characters
+
+
+def _small_file(p: Path, limit: int = 4096) -> str:
+    """A regular file's text, at most limit bytes: a FIFO or a huge file must not hold up a hook."""
+    if not stat.S_ISREG(os.stat(p).st_mode):
+        return ""
+    with open(p, "rb") as f:
+        return f.read(limit).decode("utf-8", "replace").strip()
 
 
 def _sync() -> bool:
@@ -97,6 +132,7 @@ def handle_claude(payload: dict):
         "cwd": cwd,
         "project": project_name(cwd),
         "transcript_path": payload.get("transcript_path"),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
     }
     now = time.time()
 
@@ -181,11 +217,38 @@ def find_codex_rollout(thread_id: str):
     return max(hits, key=os.path.getmtime) if hits else None
 
 
+def codex_originator(rollout: str) -> str:
+    """Which client ran the thread, from the rollout's first line (session_meta). "" if it can't be read."""
+    try:
+        with open(rollout, encoding="utf-8") as f:
+            meta = json.loads(f.readline())
+        if meta.get("type") != "session_meta":
+            return ""
+        return str((meta.get("payload") or {}).get("originator") or "")
+    except Exception:
+        return ""
+
+
+def ignored_codex_thread(rollout) -> bool:
+    """Turns that aren't a terminal agent: the Codex Desktop app (ChatGPT), which shares config.toml's notify and
+    notifies on its own, and its background model calls (safety checks, suggestions, titles), which leave no
+    rollout. An unreadable rollout is not ignored: better one notification too many than a missed one."""
+    return not rollout or "desktop" in codex_originator(rollout).lower()
+
+
 def handle_codex(payload: dict) -> None:
     if payload.get("type") != "agent-turn-complete":
         return
     tid = payload.get("thread-id") or payload.get("thread_id") or "unknown"
     key = f"codex:{tid}"
+    current = store.get_session(key) or {}
+    rollout = current.get("rollout_path")
+    if not (rollout and os.path.isfile(rollout)):  # moved or deleted since: look again
+        rollout = find_codex_rollout(tid)
+    if ignored_codex_thread(rollout):
+        if current:
+            store.delete_session(key)
+        return
     cwd = payload.get("cwd") or os.getcwd()
     inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
@@ -193,7 +256,6 @@ def handle_codex(payload: dict) -> None:
     asst = (payload.get("last-assistant-message") or "").strip()
     store.append_event({"agent": "codex", "event": "agent-turn-complete", "key": key})
 
-    current = store.get_session(key) or {}
     recent = list(current.get("recent") or [])
     if user_text:
         recent.append({"role": "user", "text": user_text})
@@ -213,9 +275,9 @@ def handle_codex(payload: dict) -> None:
         "last_user": trunc(user_text, 300),
         "recent": cap_recent(recent),
         "term": _term(),
+        "branch": git_branch(cwd) or None,  # None: not written outside a repo
+        "rollout_path": rollout,
     }
-    if not current.get("rollout_path"):
-        fields["rollout_path"] = find_codex_rollout(tid)
     sess = store.update_session(key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True)
     spawn_worker(key, sess["turn"], do_notify=True)
 

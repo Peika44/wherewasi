@@ -17,10 +17,8 @@ GROUPS = (("需要你处理", ("needs_you",)), ("可查看", ("idle",)),
 
 
 def is_zh(sess) -> bool:
-    """Card wording follows the language you use with the agent; WWI_LANG=zh|en overrides."""
-    forced = os.environ.get("WWI_LANG", "").lower()
-    if forced in ("zh", "en"):
-        return forced == "zh"
+    """Card wording follows the language you use with the agent. WWI_LANG / `lang` is only for wherewasi's
+    own words (i18n), never the card's."""
     card = sess.get("card") or {}
     return has_cjk(" ".join(str(v) for v in card.values()) + (sess.get("goal") or "") + (sess.get("last_user") or ""))
 

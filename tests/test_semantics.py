@@ -19,6 +19,10 @@ class Semantics(unittest.TestCase):
                                      "WWI_NOTIFY": "off", "WWI_NO_TERM": "1"})
         env.start()
         self.addCleanup(env.stop)
+        # Codex threads without a rollout are ignored as Codex Desktop/background calls; these are terminal turns.
+        terminal = patch.object(hooks, "ignored_codex_thread", return_value=False)
+        terminal.start()
+        self.addCleanup(terminal.stop)
 
     def turn(self, reply, tid="test", prompt="改善通知设置"):
         hooks.handle_codex({"type": "agent-turn-complete", "thread-id": tid, "cwd": "/p/app",
@@ -101,8 +105,8 @@ class Semantics(unittest.TestCase):
         v = cli.card_view(cli.live_status(sess), sess)
         self.assertEqual([r[1] for r in v["rows"]], ["Latest task", "Progress"])
         self.assertEqual(v["decide"], "No clear action found")
-        with patch.dict(os.environ, {"WWI_LANG": "zh"}):
-            self.assertEqual(cli.card_view("idle", sess)["decide"], "未识别到明确待办")
+        with patch.dict(os.environ, {"WWI_LANG": "zh"}):  # the UI language never relabels the card
+            self.assertEqual(cli.card_view("idle", sess)["decide"], "No clear action found")
 
     def test_blocked_shown_only_when_it_adds_something(self):
         sess = self.turn("已改好配置。")

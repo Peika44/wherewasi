@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
+import stat
 import sys
 import time
+from pathlib import Path
 
-from . import __version__, focus, hooks, install, store, semantics
-from .text import display_width, fit, has_cjk, strip_wrappers, trunc
+from . import __version__, focus, hooks, i18n, install, store, semantics
+from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
 LABEL = semantics.LABEL
+
+
+def status_label(st: str) -> str:
+    return LABEL.get(st, st)
 COLOR = {"needs_you": "31", "idle": "33", "working": "32", "ended": "2"}
 
 
@@ -38,12 +45,78 @@ def ago(ts) -> str:
     return f"{s // 86400}d"
 
 
-def live_status(sess: dict) -> str:
+def claude_ttys():
+    """The terminals live Claude Code processes run in, or None when that can't be told.
+
+    The pids come from ~/.claude/sessions/<pid>.json; ps says which are alive and on which tty. The session
+    ids in those files are not used: they are an undocumented format and are reported to lag after /clear.
+    None means nothing is hidden on a guess: no pid files, ps failed, or any file that doesn't look as
+    expected (a format change would otherwise leave out live processes and hide their sessions)."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "sessions"
+    pids = set()
+    for p in base.glob("*.json"):
+        pid = _pid_file(p)
+        if pid is None:
+            return None
+        pids.add(pid)
+    if not pids:
+        return None
+    ttys = focus.process_ttys()
+    if not ttys:
+        return None
+    return {ttys[pid] for pid in pids if pid in ttys}
+
+
+def _pid_file(p: Path):
+    """The pid in a <pid>.json Claude Code wrote, or None unless it is a small regular file (not a link or a
+    FIFO), whose "pid" is a plausible number that matches its name."""
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 * 1024:
+            return None
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # swapped for something else since lstat
+                return None
+            data = json.loads(f.read(64 * 1024).decode("utf-8"))
+    except Exception:
+        return None
+    pid = data.get("pid") if isinstance(data, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31 and p.stem == str(pid):
+        return pid
+    return None
+
+
+def gone_claude_sessions(sessions, live_ttys) -> set:
+    """Keys of Claude sessions that can't be running any more, though no SessionEnd said so (a closed
+    terminal, a crash, a /resume). A terminal runs one Claude at a time: a session is gone when no Claude
+    runs in its terminal, or when a newer session has been seen in that terminal since."""
+    if live_ttys is None:
+        return set()
+    newest = {}  # tty -> the session updated last there
+    for s in sessions:
+        tty = (s.get("term") or {}).get("tty")
+        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+            if tty not in newest or s.get("updated", 0) > newest[tty].get("updated", 0):
+                newest[tty] = s
+    gone = set()
+    for s in sessions:
+        tty = (s.get("term") or {}).get("tty")
+        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+            if tty not in live_ttys or newest[tty]["key"] != s["key"]:
+                gone.add(s["key"])
+    return gone
+
+
+def live_status(sess: dict, gone=frozenset()) -> str:
     """Hooks can't see every resume (e.g. you approved a permission or typed into Codex).
-    If the agent's log moved after it stopped, it is running again."""
+    If the agent's log moved after it stopped, it is running again.
+    gone: keys from gone_claude_sessions(), shown as ended."""
     status = semantics.status(sess)
     if status == "ended":
         return status
+    if sess.get("key") in gone:
+        return "ended"
     since = sess.get("status_since") or 0
     watch = None
     if sess.get("agent") == "codex":
@@ -61,10 +134,12 @@ def live_status(sess: dict) -> str:
 
 def inbox(show_all: bool = False):
     rows = []
-    for sess in store.load_sessions().values():
+    sessions = list(store.load_sessions().values())
+    gone = gone_claude_sessions(sessions, claude_ttys())
+    for sess in sessions:
         if not show_all and semantics.auxiliary_reason(sess):
             continue
-        st = live_status(sess)
+        st = live_status(sess, gone)
         if not show_all and st == "ended":
             continue
         if not show_all and st == "idle" and time.time() - sess.get("updated", 0) > 86400:
@@ -98,8 +173,65 @@ def next_line(st: str, sess: dict) -> str:
     return ("回复节选：" if source == "reply" else "") + semantics.brief(value, 80)
 
 
-def project_width(rows) -> int:
-    return min(18, max([display_width(s.get("project", "")) for _, s in rows] + [7]) + 1)
+PROJECT_MAX = 25  # display columns for "project tag" in `wwi ls`
+TAG_MAX = 14
+
+
+def project_tags(rows) -> dict:
+    """key -> a tag that tells apart the sessions of a project listed more than once: the branch when they
+    aren't all on one, else the start of the goal. "" for a project listed once."""
+    by_project = {}
+    for _, s in rows:
+        by_project.setdefault(s.get("project") or "?", []).append(s)
+    tags = {}
+    for sessions in by_project.values():
+        branches = {s.get("branch") or "" for s in sessions}
+        by_branch = len(sessions) > 1 and len(branches) > 1
+        named = [b for b in branches if b]
+        for s in sessions:
+            tag = ""
+            if len(sessions) > 1:
+                branch = s.get("branch") or ""
+                shared = max((shared_prefix([branch, other]) for other in named if other != branch), key=len,
+                             default="")
+                tag = (by_branch and short_branch(branch, shared)) or user_text(s, "goal")
+            tags[s["key"]] = (wrap(tag, TAG_MAX, max_lines=1) or [""])[0]
+    return tags
+
+
+def shared_prefix(branches) -> str:
+    """The start branch names share, up to the last / - _ or . in it ("feature/payment-")."""
+    if len(branches) < 2:
+        return ""
+    common = os.path.commonprefix(branches)
+    cut = max(common.rfind(ch) for ch in "/-_.")
+    return common[: cut + 1]
+
+
+def short_branch(branch: str, shared: str) -> str:
+    """A branch too long for its tag without the part its siblings share: "…alpha", not "feature/payme…"."""
+    if display_width(branch) <= TAG_MAX or not shared or not branch.startswith(shared) or branch == shared:
+        return branch
+    return "…" + branch[len(shared):]
+
+
+def join_tag(project: str, tag: str, width: int) -> str:
+    """project and tag in at most width columns: the project name gives way, never the tag."""
+    if not tag:
+        return fit(project, width).rstrip()
+    room = max(4, width - display_width(tag) - 1)
+    return f"{fit(project, room).rstrip()} {tag}"
+
+
+def project_labels(rows) -> dict:
+    """key -> what the PROJECT column says."""
+    tags = project_tags(rows)
+    return {s["key"]: join_tag(s.get("project") or "?", tags[s["key"]], PROJECT_MAX) for _, s in rows}
+
+
+def project_width(rows, labels=None) -> int:
+    labels = labels or project_labels(rows)
+    return max([display_width(labels.get(s["key"], "")) for _, s in rows] + [7]) + 1
 
 
 def ls_header(proj_w: int) -> str:
@@ -110,14 +242,15 @@ def ls_header(proj_w: int) -> str:
 def cmd_ls(args) -> int:
     rows = inbox(args.all)
     n_ideas = len(open_ideas())
-    idea_hint = f"💡 {n_ideas} open idea{'s' if n_ideas != 1 else ''} · `wwi ideas`" if n_ideas else ""
+    idea_hint = i18n.t("ls_ideas", n=n_ideas, s="s" if n_ideas != 1 else "") if n_ideas else ""
     if not rows:
-        print("No agent sessions yet. Run `wwi install`, then use Claude Code or Codex as usual.")
+        print(i18n.t("ls_empty"))
         if idea_hint:
             print(idea_hint)
         return 0
     width = shutil.get_terminal_size((100, 20)).columns
     links = focus.links_enabled()
+    tags = project_tags(rows)
     for group, states in semantics.GROUPS:
         members = [(i, st, sess) for i, (st, sess) in enumerate(rows, 1) if st in states]
         if not members:
@@ -131,13 +264,12 @@ def cmd_ls(args) -> int:
             print(f"{i:>2}  " + _color(title, "1"))
             print("    " + _color(fit(LABEL[st], 12).rstrip(), COLOR.get(st, "0")) + " · "
                   + fit(next_line(st, sess), max(1, width - 7 - display_width(LABEL[st]))).rstrip())
-            print("    " + _dim(fit(f"{sess.get('project', '?')} · {sess.get('agent', '?')} · {time_label(st, sess)}", width - 4).rstrip()))
+            project = join_tag(sess.get("project") or "?", tags[sess["key"]], PROJECT_MAX)
+            print("    " + _dim(fit(f"{project} · {sess.get('agent', '?')} · {time_label(st, sess)}", width - 4).rstrip()))
     print()
     if idea_hint:
         print(idea_hint)
-    jump = "click a project or `wwi go N`" if links else "`wwi go N`"
-    print(_dim(f"`wwi show N` for the full card · {jump} to jump to its terminal · "
-               "`++ idea` in Claude Code or `wwi idea \"…\"` to catch a thought"))
+    print(_dim(i18n.t("ls_hint")))
     return 0
 
 
@@ -194,7 +326,9 @@ def cmd_show(args) -> int:
         return 1
     v = card_view(st, sess)
     L = v["labels"]
-    title = _color(f"{v['project']} · {v['agent']} · {LABEL.get(st, st)} ({v['ago']})", COLOR.get(st, "1"))
+    width = max(40, min(shutil.get_terminal_size((100, 20)).columns, 110))
+    title = fit(f"{v['project']} · {v['agent']} · {status_label(st)} ({v['ago']})", width).rstrip()
+    title = _color(title, COLOR.get(st, "1"))
     if focus.links_enabled() and sess.get("term"):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
@@ -203,26 +337,32 @@ def cmd_show(args) -> int:
     print()
     pad = max(display_width(lab) for lab in [r[1] for r in v["rows"]] + [L["decide"], L["note"]]) + 2
 
-    def row(label, value):
-        if value:
-            print(f"{fit(label, pad)}{value}")
+    def row(label, value, max_lines=0, after=""):
+        """label, then the value wrapped under itself (never back to column 0)."""
+        for n, line in enumerate(wrap(value, width - pad, max_lines)):
+            print(f"{fit(label if n == 0 else '', pad)}{line}")
+        if after:
+            print(f"{' ' * pad}{after}")
 
-    for _, label, value in v["rows"]:
-        row(label, value)
-    row(L["decide"], v["decide"])
+    for key, label, value in v["rows"]:
+        row(label, value, max_lines=2 if key == "asked" else 0)  # what you said last can be a whole paste
+    if v["decide"]:
+        row(L["decide"], v["decide"])
     for i, opt in enumerate(v["options"], 1):
-        print(f"{' ' * pad}  {i}) {opt}")
+        for n, line in enumerate(wrap(opt, width - pad - 5)):
+            print(f"{' ' * pad}  {f'{i})' if n == 0 else '  '} {line}")
     if v["note"]:
-        row(L["note"], f"{v['note']}  {_dim('(' + v['note_ago'] + ' ago)')}")
+        row(L["note"], v["note"], after=_dim(f"({v['note_ago']} ago)"))
     if v["ideas"]:
         print()
         print(f"💡 {L['ideas']}")
-        print_ideas(v["ideas"], show_project=False)
+        print_ideas(v["ideas"], show_project=False, width=width)
     print()
     if getattr(args, "details", False):
-        print(_dim(f"card: {v['source']} · session {v['key']}"))
+        print(_dim(fit(f"card: {v['source']} · session {v['key']}", width).rstrip()))
     target = args.target if args.target and ":" not in str(args.target) else "<编号>"  # never echo a session ID
-    print(_dim(f"⏎ 或 wwi go {target} 返回会话" + ("" if getattr(args, "details", False) else " · d / --details 看路径和会话 ID")))
+    hint = f"⏎ 或 wwi go {target} 返回会话" + ("" if getattr(args, "details", False) else " · d / --details 看路径和会话 ID")
+    print(_dim(fit(hint, width).rstrip()))
     return 0
 
 
@@ -335,14 +475,15 @@ def cmd_idea(args) -> int:
     return 0
 
 
-def print_ideas(ideas, show_project=True) -> None:
+def print_ideas(ideas, show_project=True, width=0) -> None:
+    """width: cut each line to it (0: as long as it is)."""
+    cut = (lambda s: fit(s, width).rstrip()) if width else (lambda s: s)
     for i in ideas:
         proj = fit(i.get("project", ""), 15) if show_project else ""
         mark = "✓ " if i.get("done_at") else ""
-        line = f"{i['id']:>3}  {proj}{ago(i.get('created')):>4}  {mark}{i['text']}"
-        print(line)
+        print(cut(f"{i['id']:>3}  {proj}{ago(i.get('created')):>4}  {mark}{i['text']}"))
         if i.get("context"):
-            print(_dim(" " * (11 + (15 if show_project else 0)) + f"while: {i['context']}"))
+            print(_dim(cut(" " * (11 + (15 if show_project else 0)) + f"while: {i['context']}")))
 
 
 def cmd_ideas(args) -> int:

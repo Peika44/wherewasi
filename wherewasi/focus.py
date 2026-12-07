@@ -33,24 +33,37 @@ _APP_NAMES = {
 
 # ---------------------------------------------------------------- capture (runs in hooks: keep it fast)
 
-def _controlling_tty(pid: int) -> str:
-    """The tty of the nearest ancestor that has one. Hooks themselves usually have none."""
+def _processes() -> dict:
+    """pid -> (ppid, tty) for every process; tty is "" when it has none. {} if ps failed."""
     try:
         out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,tty="], capture_output=True, text=True,
                              timeout=2).stdout
     except Exception:
-        return ""
+        return {}
     procs = {}
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            procs[int(parts[0])] = (int(parts[1]), parts[2])
+            tty = parts[2]
+            tty = "" if tty in ("?", "??", "-") else (tty if tty.startswith("/dev/") else "/dev/" + tty)
+            procs[int(parts[0])] = (int(parts[1]), tty)
+    return procs
+
+
+def process_ttys() -> dict:
+    """pid -> tty, for the processes that have one."""
+    return {pid: tty for pid, (_, tty) in _processes().items() if tty}
+
+
+def _controlling_tty(pid: int) -> str:
+    """The tty of the nearest ancestor that has one. Hooks themselves usually have none."""
+    procs = _processes()
     for _ in range(12):
         if pid not in procs:
             return ""
         ppid, tty = procs[pid]
-        if tty not in ("?", "??", "-", ""):
-            return tty if tty.startswith("/dev/") else "/dev/" + tty
+        if tty:
+            return tty
         pid = ppid
     return ""
 
