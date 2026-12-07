@@ -91,6 +91,13 @@ def get_session(key):
     return load_sessions().get(key)
 
 
+def delete_session(key) -> None:
+    with locked():
+        sessions = load_sessions()
+        if sessions.pop(key, None) is not None:
+            _save_sessions(sessions)
+
+
 def delete_older_than(days: float) -> int:
     cutoff = time.time() - days * 86400
     with locked():
