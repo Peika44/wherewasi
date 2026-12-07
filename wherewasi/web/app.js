@@ -63,8 +63,14 @@ async function send(body){
  catch(e){if(e.status)retry=null;error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
  finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
 }
-$('loginForm').onsubmit=async e=>{e.preventDefault();token=$('token').value.trim();try{data=await api('/api/snapshot');lastOK=Date.now();$('token').value='';$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;error('');render();await refresh();}catch(e){token='';error(e.message);}};
-function lock(){token='';data=null;selected=null;retry=null;$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
+// The key stays on this device (localStorage of this origin only) until it stops working or you lock.
+// Only a 401 forgets it: a dropped connection must not log you out.
+const SAVED='wwi-remote-token';
+const saved=()=>{try{return localStorage.getItem(SAVED)||'';}catch(e){return '';}};
+const remember=t=>{try{t?localStorage.setItem(SAVED,t):localStorage.removeItem(SAVED);}catch(e){}};
+async function unlock(t){token=t;try{data=await api('/api/snapshot');lastOK=Date.now();remember(t);$('token').value='';$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;error('');render();await refresh();}catch(e){token='';if(e.status===401)remember('');error(e.status===401&&t===saved()?'保存的密钥已失效，请重新输入':e.message);}}
+$('loginForm').onsubmit=e=>{e.preventDefault();unlock($('token').value.trim());};
+function lock(){remember('');token='';data=null;selected=null;retry=null;$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
 $('logout').onclick=lock;
 $('new').onclick=()=>{if(!data.projects.length){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));$('create').showModal();};
 $('createForm').onsubmit=async e=>{e.preventDefault();const result=await send({kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value});if(result){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
@@ -73,3 +79,4 @@ $('stop').onclick=async()=>{const task=data.tasks.find(t=>t.id===selected.id);aw
 for(const b of document.querySelectorAll('.close'))b.onclick=()=>b.closest('dialog').close();
 for(const b of document.querySelectorAll('[data-filter]'))b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('[data-filter]').forEach(x=>x.classList.toggle('active',x===b));render();};
 setInterval(refresh,4000);
+if(saved())unlock(saved());

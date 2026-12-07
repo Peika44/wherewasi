@@ -108,13 +108,31 @@ class Remote(unittest.TestCase):
         args=remote.agent_argv(dict(agent='codex',session='abc'))
         self.assertIn('resume',args);self.assertEqual(args[-1],'-')
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
-        args=remote.agent_argv(dict(agent='claude',session='abc'))
+        with patch.object(remote,'_ASK_MODE','manual'):  # as if Claude Code 2.x is installed, whatever this machine has
+            args=remote.agent_argv(dict(agent='claude',session='abc'))
         self.assertIn('manual',args);self.assertNotIn('--dangerously-skip-permissions',args)
 
     def test_permission_failure_and_reply_parser(self):
         sid, reply, err=remote.parse_event('claude',dict(type='result',session_id='abc',result='需要授权',permission_denials=[{}]))
         self.assertEqual(sid,'abc');self.assertEqual(reply,'需要授权');self.assertTrue(err)
         self.assertEqual(remote.parse_event('codex',dict(type='item.completed',item=dict(type='command_execution',text='secret')))[1],'')
+
+    def test_failed_agent_says_why_from_stderr(self):
+        tid = self.create()['task']
+        remote.worker(tid, self.fake("import sys; sys.stdin.read(); sys.stderr.write(\"Error: option '--permission-mode <mode>' argument 'manual' is invalid.\\n\"); sys.exit(1)"))
+        row = self.row(tid)
+        self.assertEqual(row['state'], 'failed')
+        self.assertIn("argument 'manual' is invalid", row['error'])
+
+    def test_claude_ask_mode_follows_the_installed_cli(self):
+        for help_text, mode in (('choices: "acceptEdits", "auto", "bypassPermissions", "manual", "plan"', 'manual'),
+                                ('choices: "acceptEdits", "bypassPermissions", "default", "plan"', 'default'),
+                                ('', 'default')):
+            with patch.object(remote, '_ASK_MODE', None), \
+                    patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, help_text, '')):
+                argv = remote.agent_argv({'agent': 'claude', 'session': ''})
+            self.assertEqual(argv[argv.index('--permission-mode') + 1], mode)
+            self.assertNotIn('bypassPermissions', argv)
 
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
