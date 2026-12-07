@@ -212,6 +212,7 @@ def snapshot():
     watched = [{k: s[k] for k in ('id', 'title', 'project', 'agent', 'status', 'time', 'progress', 'reply', 'action')}
                for s in local_snapshot()['cards']]
     return {'projects': projects, 'canCreateProjects': can_create, 'tasks': tasks, 'watched': watched,
+            'limits': {'claude': claude_limit(), 'codex': codex_limit()},
             'commands': commands, 'time': time.time()}
 
 
@@ -221,12 +222,70 @@ def agent_argv(task):
         if task['session']:
             args += ['resume', task['session']]
         return args + ['--json', '-']
-    # acceptEdits: edits inside the project go through, as Codex's workspace-write sandbox allows; shell commands
-    # and anything else that needs approval are still refused (nobody is there to approve them). In 1.x and 2.x.
-    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']
+    # auto (Claude Code 2.x): edits and routine commands (git, builds, tests) go through; a built-in check refuses
+    # what it judges risky. Refusals are reported on the task. Never bypassPermissions.
+    args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'auto']
     if task['session']:
         args += ['--resume', task['session']]
     return args
+
+
+def save_claude_limit(info):
+    """Claude reports its rate limit only while it runs (rate_limit_event): keep the latest, for the agent picker.
+    Only these fields; nothing about the conversation."""
+    if not isinstance(info, dict):
+        return
+    keep = {k: info[k] for k in ('status', 'resetsAt', 'rateLimitType', 'utilization')
+            if isinstance(info.get(k), (str, int, float)) and not isinstance(info.get(k), bool)}
+    if keep:
+        tmp = root() / 'claude-limit.json.tmp'
+        tmp.write_text(json.dumps(dict(keep, at=time.time())))
+        os.replace(tmp, root() / 'claude-limit.json')
+
+
+def claude_limit():
+    try:
+        value = json.loads((root() / 'claude-limit.json').read_text())
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def codex_limit():
+    """The latest rate_limits Codex wrote into a session log on this machine (5-hour and weekly windows, % used).
+    Reads only the tail of the newest few logs; None if there is none."""
+    base = Path(os.environ.get('CODEX_HOME') or (Path.home() / '.codex')) / 'sessions'
+    try:
+        logs = sorted(base.glob('*/*/*/*.jsonl'), key=lambda f: f.stat().st_mtime, reverse=True)[:5]
+    except OSError:
+        return None
+    for log in logs:
+        try:
+            with open(log, 'rb') as f:
+                f.seek(max(0, log.stat().st_size - 512 * 1024))
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if b'rate_limits' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            payload = event.get('payload') if isinstance(event, dict) else None
+            limits = payload.get('rate_limits') if isinstance(payload, dict) else None
+            if not isinstance(limits, dict) or not (limits.get('primary') or limits.get('secondary')):
+                continue
+            windows = {}
+            for name in ('primary', 'secondary'):
+                w = limits.get(name)
+                if isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float)):
+                    windows[name] = {k: w.get(k) for k in ('used_percent', 'window_minutes', 'resets_at')
+                                     if isinstance(w.get(k), (int, float))}
+            if windows:
+                return dict(windows, at=log.stat().st_mtime)
+    return None
 
 
 def stderr_tail(data: bytes, limit=300) -> str:
@@ -346,6 +405,8 @@ def _worker(tid, argv_factory, project_lock):
                         error = failure
                     if task['agent'] == 'claude':
                         note = denial_note(event) or note
+                        if isinstance(event, dict) and event.get('type') == 'rate_limit_event':
+                            save_claude_limit(event.get('rate_limit_info'))
             err = bytearray()
 
             def read_errors():  # drained so the agent never blocks on a full pipe; only the end is kept

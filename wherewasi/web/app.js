@@ -12,7 +12,7 @@ async function api(path, body){
  if(!response.ok){const e=new Error(result.error||'请求失败');e.status=response.status;throw e;}
  return result;
 }
-function ago(ts){const seconds=Math.max(0,Math.floor(Date.now()/1000-ts));return seconds<60?`${seconds} 秒前` : seconds<3600?`${Math.floor(seconds/60)} 分钟前`:`${Math.floor(seconds/3600)} 小时前`;}
+function ago(ts){const seconds=Math.max(0,Math.floor(Date.now()/1000-ts));return seconds<60?`${seconds} 秒前` : seconds<3600?`${Math.floor(seconds/60)} 分钟前`:seconds<172800?`${Math.floor(seconds/3600)} 小时前`:`${Math.floor(seconds/86400)} 天前`;}
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 function card(task,watched=false){
  const state=watched?task.status:task.state, el=node('button',undefined,`card ${state}`); el.type='button';
@@ -72,8 +72,19 @@ async function unlock(t){token=t;try{data=await api('/api/snapshot');lastOK=Date
 $('loginForm').onsubmit=e=>{e.preventDefault();unlock($('token').value.trim());};
 function lock(){remember('');token='';data=null;selected=null;retry=null;$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
 $('logout').onclick=lock;
+// What the agent last reported about its rate limit: the last known value, never a live reading.
+const clock=ts=>new Date(ts*1000).toLocaleString('zh-CN',{weekday:'short',hour:'2-digit',minute:'2-digit'});
+function windowText(w,name){if(!w)return '';const reset=w.resets_at&&w.resets_at*1000>Date.now()?`，${clock(w.resets_at)} 重置`:'（已重置）';return `${name}已用 ${Math.round(w.used_percent)}%${reset}`;}
+function limitText(agent){const l=(data&&data.limits||{})[agent];if(!l)return agent==='claude'?'还没有 Claude 的用量记录；跑一次任务后会显示。':'这台电脑上还没有 Codex 的用量记录。';
+ if(agent==='codex')return [windowText(l.primary,'5 小时额度'),windowText(l.secondary,'本周额度')].filter(Boolean).join(' · ')+` · 数据来自 ${ago(l.at)}`;
+ const word={allowed:'额度正常',allowed_warning:'接近上限',rejected:'已达上限'}[l.status]||l.status||'状态未知';
+ const used=typeof l.utilization==='number'?` · 已用 ${Math.round(l.utilization<=1?l.utilization*100:l.utilization)}%`:'';
+ const reset=l.resetsAt&&l.resetsAt*1000>Date.now()?` · ${clock(l.resetsAt)} 重置`:'';
+ return `${word}${used}${reset} · 数据来自 ${ago(l.at)}`;}
+function showLimit(){$('limit').textContent=limitText($('agent').value);}
+$('agent').onchange=showLimit;
 function fillProjects(pick){$('project').replaceChildren(...data.projects.map(p=>{const option=node('option',p.name);option.value=p.id;return option;}));if(pick)$('project').value=pick;}
-$('new').onclick=()=>{if(!data.projects.length&&!data.canCreateProjects){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}fillProjects();$('newProjectToggle').hidden=!data.canCreateProjects;$('newProject').hidden=!(data.canCreateProjects&&!data.projects.length);$('create').showModal();};
+$('new').onclick=()=>{if(!data.projects.length&&!data.canCreateProjects){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}fillProjects();showLimit();$('newProjectToggle').hidden=!data.canCreateProjects;$('newProject').hidden=!(data.canCreateProjects&&!data.projects.length);$('create').showModal();};
 $('newProjectToggle').onclick=()=>{$('newProject').hidden=!$('newProject').hidden;if(!$('newProject').hidden)$('newProjectName').focus();};
 $('makeProject').onclick=async()=>{const input=$('newProjectName');if(!input.reportValidity()||!input.value)return;
  $('makeProject').disabled=true;
