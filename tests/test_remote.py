@@ -20,6 +20,8 @@ class Remote(unittest.TestCase):
         self.env = patch.dict(os.environ, {'WWI_HOME': tmp.name, 'WWI_NOTIFY': 'off',
                                            'CODEX_HOME': str(Path(tmp.name) / 'codex')})  # never this machine's logs
         self.env.start(); self.addCleanup(self.env.stop)
+        live = patch.multiple(remote, CODEX_APP_SERVER=None, _codex_live_started=0.0)  # never this machine's Codex
+        live.start(); self.addCleanup(live.stop)
         self.path = Path(tmp.name)
         self.project = remote.register('测试项目', tmp.name)
 
@@ -199,6 +201,48 @@ class Remote(unittest.TestCase):
         remote.parse_event('codex', {'type': 'error', 'message': limit})
         status = remote.snapshot()['limits']['codex']
         self.assertTrue(status['blocked']); self.assertEqual(status['until'], 'Dec 7th, 2026 12:18 AM')
+
+    FAKE_APP_SERVER = (
+        "import sys,json\n"
+        "for line in sys.stdin:\n"
+        "    m=json.loads(line)\n"
+        "    if m.get('id')==1: print(json.dumps({'id':1,'result':{}}),flush=True)\n"
+        "    if m.get('id')==2: print(json.dumps({'id':2,'result':{'rateLimits':{"
+        "'primary':{'usedPercent':0,'windowDurationMins':300,'resetsAt':4102444800},"
+        "'secondary':{'usedPercent':16,'windowDurationMins':10080,'resetsAt':4102444800}}}}),flush=True)\n")
+
+    def test_codex_live_reading_wins_over_an_old_block(self):
+        remote.parse_event('codex', {'type': 'error', 'message': "You've hit your usage limit. Try again at 9 AM."})
+        self.assertTrue(remote.snapshot()['limits']['codex']['blocked'])  # live reading is off here
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', self.FAKE_APP_SERVER]):
+            remote.refresh_codex_live().join(15)
+            status = remote.codex_status()
+        self.assertNotIn('blocked', status)
+        self.assertEqual(status['primary'], {'used_percent': 0, 'window_minutes': 300, 'resets_at': 4102444800})
+        self.assertEqual(status['secondary']['used_percent'], 16)
+        self.assertAlmostEqual(status['at'], time.time(), delta=30)
+
+    def test_codex_live_reading_at_most_once_a_minute(self):
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', self.FAKE_APP_SERVER]):
+            first = remote.refresh_codex_live()
+            self.assertIsNotNone(first)
+            for _ in range(5):
+                self.assertIsNone(remote.refresh_codex_live())
+            first.join(15)
+
+    def test_codex_live_reading_failures_are_quiet(self):
+        for argv in (['/nonexistent/codex', 'app-server'], [sys.executable, '-c', 'import sys; sys.exit(3)'],
+                     [sys.executable, '-c', 'print("not json"); print("{}")']):
+            with patch.object(remote, 'CODEX_APP_SERVER', argv):
+                self.assertIsNone(remote.read_codex_live())
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', 'import time; time.sleep(60)']):
+            started = time.time()
+            self.assertIsNone(remote.read_codex_live(timeout=1))
+            self.assertLess(time.time() - started, 10)
+        with patch.object(remote, 'CODEX_APP_SERVER', [sys.executable, '-c', 'import time; time.sleep(60)']):
+            started = time.time(); remote._codex_live_started = 0.0
+            remote.snapshot()  # the request never waits for Codex
+            self.assertLess(time.time() - started, 5)
 
     def test_codex_failure_says_why(self):
         limit = "You've hit your usage limit. Try again at Dec 7th, 2026 12:18 AM."

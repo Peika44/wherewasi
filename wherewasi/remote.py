@@ -298,9 +298,92 @@ def codex_limit():
     return None
 
 
+CODEX_APP_SERVER = ['codex', 'app-server']  # tests replace this; None turns the live reading off
+_codex_live_lock = threading.Lock()
+_codex_live_started = 0.0
+
+
+def read_codex_live(timeout=15):
+    """Ask this machine's Codex for its current limits (app-server `account/rateLimits/read`: a read, it spends
+    nothing). Same shape as codex_limit(), `at` = now. None if Codex isn't there, isn't signed in, or is slow."""
+    if not CODEX_APP_SERVER:
+        return None
+    try:
+        process = subprocess.Popen(CODEX_APP_SERVER, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except OSError:
+        return None
+    timer = threading.Timer(timeout, process.kill)  # a kill ends readline() below
+    timer.start()
+    try:
+        for message in ({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                         'params': {'clientInfo': {'name': 'wherewasi', 'version': '0'}}},
+                        {'jsonrpc': '2.0', 'method': 'initialized'},
+                        {'jsonrpc': '2.0', 'id': 2, 'method': 'account/rateLimits/read'}):
+            process.stdin.write(json.dumps(message) + '\n')
+        process.stdin.flush()  # stdin stays open: app-server quits on EOF before it answers
+        for line in process.stdout:
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reply, dict) and reply.get('id') == 2:
+                result = reply.get('result')
+                limits = result.get('rateLimits') if isinstance(result, dict) else None
+                if not isinstance(limits, dict):
+                    return None
+                windows = {}
+                for name in ('primary', 'secondary'):
+                    w = limits.get(name)
+                    if isinstance(w, dict) and isinstance(w.get('usedPercent'), (int, float)):
+                        windows[name] = {key: w[src] for key, src in (('used_percent', 'usedPercent'),
+                                         ('window_minutes', 'windowDurationMins'), ('resets_at', 'resetsAt'))
+                                         if isinstance(w.get(src), (int, float)) and not isinstance(w.get(src), bool)}
+                return dict(windows, at=time.time()) if windows else None
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        timer.cancel()
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            process.wait(timeout=5)
+        for pipe in (process.stdin, process.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
+def refresh_codex_live(every=60):
+    """At most once a minute, in the background: /api/state never waits for Codex. Kept in codex-live.json."""
+    global _codex_live_started
+    with _codex_live_lock:
+        if not CODEX_APP_SERVER or time.time() - _codex_live_started < every:
+            return None
+        _codex_live_started = time.time()
+
+    def run():
+        live = read_codex_live()
+        if live:
+            tmp = root() / 'codex-live.json.tmp'
+            tmp.write_text(json.dumps(live))
+            os.replace(tmp, root() / 'codex-live.json')
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
 def codex_status():
-    """The latest of: the numbers in Codex's logs, or a refusal for its usage limit seen by a task here."""
+    """The latest of: Codex's live reading, the numbers in its logs, or a refusal for its usage limit seen by a
+    task here."""
+    refresh_codex_live()
     limit = codex_limit()
+    try:
+        live = json.loads((root() / 'codex-live.json').read_text())
+    except (OSError, ValueError):
+        live = None
+    if isinstance(live, dict) and (not limit or live.get('at', 0) > limit.get('at', 0)):
+        limit = live
     try:
         block = json.loads((root() / 'codex-block.json').read_text())
     except (OSError, ValueError):
