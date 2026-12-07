@@ -183,6 +183,12 @@ class Remote(unittest.TestCase):
         self.assertEqual(limits['codex']['secondary']['window_minutes'], 10080)
         self.assertEqual({k for k in limits['claude'] if k != 'at'}, {'status', 'resetsAt', 'rateLimitType'})  # known fields only
 
+    def test_codex_failure_says_why(self):
+        limit = "You've hit your usage limit. Try again at Dec 7th, 2026 12:18 AM."
+        self.assertIn('Dec 7th', remote.parse_event('codex', {'type': 'error', 'message': limit})[2])
+        self.assertIn('usage limit', remote.parse_event('codex', {'type': 'turn.failed', 'error': {'message': limit}})[2])
+        self.assertTrue(remote.parse_event('codex', {'type': 'turn.failed'})[2])  # no message: the generic one
+
     def test_invalid_requests(self):
         for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
             with self.assertRaises(ValueError):remote.submit(value)

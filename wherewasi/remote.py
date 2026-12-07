@@ -306,7 +306,10 @@ def parse_event(agent, event):
         if event.get('type') == 'item.completed' and isinstance(item, dict) and item.get('type') == 'agent_message':
             reply = item.get('text', '')
         if event.get('type') in ('error', 'turn.failed'):
-            error = 'Agent 报告执行失败，请在本机检查会话'
+            # Codex says why (a usage limit and when it resets, a login problem): pass that on.
+            detail = event.get('message') if event.get('type') == 'error' else (event.get('error') or {}).get('message')
+            detail = ' '.join(detail.split())[:300] if isinstance(detail, str) else ''
+            error = f'Codex 报告失败：{detail}' if detail else 'Agent 报告执行失败，请在本机检查会话'
     else:
         sid = event.get('session_id', '')
         if event.get('type') == 'result':
