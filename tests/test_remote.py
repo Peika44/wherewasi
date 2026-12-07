@@ -108,14 +108,27 @@ class Remote(unittest.TestCase):
         args=remote.agent_argv(dict(agent='codex',session='abc'))
         self.assertIn('resume',args);self.assertEqual(args[-1],'-')
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
-        with patch.object(remote,'_ASK_MODE','manual'):  # as if Claude Code 2.x is installed, whatever this machine has
-            args=remote.agent_argv(dict(agent='claude',session='abc'))
-        self.assertIn('manual',args);self.assertNotIn('--dangerously-skip-permissions',args)
+        args=remote.agent_argv(dict(agent='claude',session='abc'))
+        self.assertEqual(args[args.index('--permission-mode')+1],'acceptEdits')  # edits yes, commands still refused
+        self.assertNotIn('--dangerously-skip-permissions',args);self.assertNotIn('bypassPermissions',args)
 
     def test_permission_failure_and_reply_parser(self):
-        sid, reply, err=remote.parse_event('claude',dict(type='result',session_id='abc',result='需要授权',permission_denials=[{}]))
-        self.assertEqual(sid,'abc');self.assertEqual(reply,'需要授权');self.assertTrue(err)
+        event=dict(type='result',session_id='abc',result='需要授权',permission_denials=[{'tool_name':'Bash'},{'tool_name':'Bash'}])
+        sid, reply, err=remote.parse_event('claude',event)
+        self.assertEqual(sid,'abc');self.assertEqual(reply,'需要授权');self.assertFalse(err)  # a refusal isn't a failed turn
+        self.assertIn('Bash',remote.denial_note(event));self.assertEqual(remote.denial_note(dict(type='result')),'')
+        self.assertTrue(remote.parse_event('claude',dict(type='result',is_error=True))[2])
         self.assertEqual(remote.parse_event('codex',dict(type='item.completed',item=dict(type='command_execution',text='secret')))[1],'')
+
+    def test_refused_tool_keeps_the_task_open(self):
+        tid = self.create(); tid = tid['task']
+        with remote.db() as c:
+            c.execute("UPDATE tasks SET agent='claude' WHERE id=?", (tid,))
+        remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'result','session_id':'s1','result':'现在的情况：都好。','permission_denials':[{'tool_name':'Bash'}]}))"))
+        row = self.row(tid)
+        self.assertEqual(row['state'], 'idle')  # you can send the next prompt
+        self.assertEqual(row['reply'], '现在的情况：都好。')
+        self.assertIn('Bash', row['error'])
 
     def test_failed_agent_says_why_from_stderr(self):
         tid = self.create()['task']
@@ -123,16 +136,6 @@ class Remote(unittest.TestCase):
         row = self.row(tid)
         self.assertEqual(row['state'], 'failed')
         self.assertIn("argument 'manual' is invalid", row['error'])
-
-    def test_claude_ask_mode_follows_the_installed_cli(self):
-        for help_text, mode in (('choices: "acceptEdits", "auto", "bypassPermissions", "manual", "plan"', 'manual'),
-                                ('choices: "acceptEdits", "bypassPermissions", "default", "plan"', 'default'),
-                                ('', 'default')):
-            with patch.object(remote, '_ASK_MODE', None), \
-                    patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, help_text, '')):
-                argv = remote.agent_argv({'agent': 'claude', 'session': ''})
-            self.assertEqual(argv[argv.index('--permission-mode') + 1], mode)
-            self.assertNotIn('bypassPermissions', argv)
 
     def test_new_projects_only_under_the_local_root(self):
         with self.assertRaises(ValueError):  # off until set on this machine
