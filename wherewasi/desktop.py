@@ -1,0 +1,61 @@
+"""Local JSON bridge for the optional macOS window. No server or model calls."""
+import json
+import os
+import sys
+
+from . import cli, focus, semantics, store
+
+
+def return_target(sess):
+    """Conservative capability, not a promise that OS automation will succeed."""
+    term = sess.get('term') or {}
+    if cli.live_status(sess) == 'ended':
+        return False, '会话已结束'
+    if term.get('tmux_pane'):
+        return (True, '返回 tmux 会话') if focus.tmux_pane_alive(term) else (False, '原 tmux pane 已关闭')
+    if term.get('iterm'):
+        return True, '返回 iTerm 会话'
+    if term.get('tty') and term.get('program') in ('Apple_Terminal', 'iTerm.app'):
+        return (True, '返回终端会话') if os.path.exists(term['tty']) else (False, '原终端已关闭')
+    if term.get('wezterm_pane') and focus._which('wezterm'):
+        return True, '返回 WezTerm 会话'
+    if term.get('kitty_window') and focus._which('kitty'):
+        return True, '尝试返回 kitty 会话'
+    return False, '未记录可定位的终端；请手动返回原会话'
+
+
+def snapshot(show_all=False):
+    sessions = store.load_sessions()
+    hidden = sum(bool(semantics.auxiliary_reason(s)) for s in sessions.values())
+    cards = []
+    for state, sess in cli.inbox(show_all):
+        view = cli.card_view(state, sess)
+        can_return, return_reason = return_target(sess)
+        progress, source = semantics.progress(sess, state)
+        cards.append(dict(id=sess['key'], title=semantics.task_title(sess), project=view['project'],
+                          agent=view['agent'], status=state, time=view['ago'], progress=progress,
+                          progressLabel='最近回复（节选）' if source == 'reply' else '已有进展',
+                          reply=semantics.readable_reply(semantics.latest_reply(sess.get('recent'))),
+                          action=view['decide'], hasAction=view['has_action'], options=view['options'],
+                          cwd=view['cwd'], source=view['source'], note=view['note'],
+                          auxiliary=semantics.auxiliary_reason(sess),
+                          canReturn=can_return, returnReason=return_reason))
+    return dict(cards=cards, hidden=hidden)
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ['snapshot']:
+        result = snapshot('--all' in args)
+    elif len(args) == 2 and args[0] == 'focus':
+        sess = store.get_session(args[1])
+        allowed, reason = return_target(sess) if sess else (False, '会话不存在')
+        ok, message = focus.focus(sess) if allowed else (False, reason)
+        result = dict(ok=ok, message=message)
+    else:
+        result = dict(error='Expected snapshot [--all] or focus SESSION_KEY')
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

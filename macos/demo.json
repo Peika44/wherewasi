@@ -1,0 +1,62 @@
+{
+  "hidden": 2,
+  "cards": [
+    {
+      "id": "oura",
+      "title": "让 Open Oura 在 iPhone 上运行",
+      "project": "open_health",
+      "agent": "claude",
+      "status": "needs_you",
+      "time": "已等 3m",
+      "progress": "Open Oura 已改为在 MacBook 上写代码、在 mini 上构建。mini 自动续签，代码已备份至私有 GitHub 仓库。",
+      "progressLabel": "已有进展",
+      "action": "在 iPhone 的「设置 → 通用 → VPN 与设备管理」里信任开发者证书，App 才能打开。",
+      "hasAction": true,
+      "options": [],
+      "cwd": "/demo/open_health",
+      "source": "heuristic",
+      "note": "",
+      "auxiliary": "",
+      "canReturn": true,
+      "returnReason": "返回已记录的终端"
+    },
+    {
+      "id": "notify",
+      "title": "降低通知噪音",
+      "project": "wherewasi",
+      "agent": "codex",
+      "status": "idle",
+      "time": "更新于 1m 前",
+      "progress": "已改成只在需要你时提醒。普通回合结束不再通知。",
+      "progressLabel": "已有进展",
+      "action": "未识别到明确待办",
+      "hasAction": false,
+      "options": [],
+      "cwd": "/demo/wherewasi",
+      "source": "heuristic",
+      "note": "",
+      "auxiliary": "",
+      "canReturn": false,
+      "returnReason": "未记录可定位的终端；请手动返回原会话"
+    },
+    {
+      "id": "ui",
+      "title": "把会话整理成卡片",
+      "project": "wherewasi",
+      "agent": "codex",
+      "status": "working",
+      "time": "更新于 1m 前",
+      "progress": "正在调整卡片的信息层级和窄窗口布局。",
+      "progressLabel": "已有进展",
+      "action": "未识别到明确待办",
+      "hasAction": false,
+      "options": [],
+      "cwd": "/demo/wherewasi",
+      "source": "heuristic",
+      "note": "",
+      "auxiliary": "",
+      "canReturn": false,
+      "returnReason": "未记录可定位的终端；请手动返回原会话"
+    }
+  ]
+}

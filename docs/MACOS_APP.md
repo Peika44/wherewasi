@@ -1,0 +1,55 @@
+# macOS 卡片窗口
+
+原生 SwiftUI/AppKit 窗口，复用 wherewasi 的本地 Python 状态层。每张卡是一段会话/任务，
+agent 和项目是辅助标签。没有 Web 服务、远程执行、agent 编排或新增模型调用。
+
+## 使用
+
+本地已构建的应用位于 `build/Wherewasi.app`，在 Finder 中双击即可打开，不需要启动终端面板。
+窗口每三秒刷新一次，菜单栏数字表示需要处理的会话数。关闭窗口后可以点击菜单栏数字重新打开；
+使用应用菜单的退出或 Cmd-Q 完全退出窗口程序。原有 agent hooks 和通知是独立的，不随窗口退出而停止。
+
+从源代码重新构建（macOS 13+、Apple Command Line Tools、Python 3.9+）：
+
+```sh
+python3 tools/build_macos.py
+open build/Wherewasi.app
+```
+
+这是本地开发构建：bundle 记录构建时的 Python 路径和仓库位置。请保留该 Python 和仓库，移动仓库后重新构建。
+它尚不是可分发的独立安装包，未做 Apple notarization，也未测试其他 Mac。
+编译产物放在已忽略的 `build/` 中，不加入源码版本控制。
+
+## 卡片与 recap
+
+- 默认按需要你处理、有新进展、进行中分组；支持搜索任务、项目或 agent。
+- 点击任务标题或“查看详情”查看进展、待办、选项和笔记。
+- 路径、session ID 和摘要来源放在“技术详情”中。
+- 不可定位的会话显示“需手动返回”，悬停或查看详情可见原因。关闭的 pane / 不存在的 tty 不提供返回按钮。
+  有定位信息仍可能因权限、终端关闭或位置过期而失败，错误会留在窗口中。
+- 只有用户点击返回按钮才调用原有终端聚焦功能；不发 prompt、不在卡片里替用户回答。
+- 纯标题生成记录默认隐藏，可以勾选“包含辅助与历史记录”找回；不删除数据。
+- 有用的自动 recap 保留，去掉 `turn off recaps in /config` 之类尾注，拆成进展和明确下一步。
+  不把一个 recap 仅凭同项目名称合并进另一个会话，以免贴错任务。
+- helper 识别基于已有 prompt 和回复形状，是可逆的启发式规则，不是可靠的上游会话类型标记。
+
+示例：Oura recap 中的 MacBook 编码、mini 构建和代码备份显示为进展；在 iPhone 设置中信任证书显示为下一步。
+普通完成说明、条件式建议（“你想试的话…”）仍不变成待办。JSON 摘要会提取可读文本，不把整段 JSON 展示出来。
+
+## 架构与验证
+
+`macos/main.swift` → 本地子进程 `python -m wherewasi.desktop snapshot` → 共用 `cli` / `semantics`。
+返回操作通过同一 bridge 按已存在的 session key 查找；执行前重新验证可定位性。
+bridge 不接受任意命令、路径或 URL 来执行，不运行服务、不监听端口。
+
+测试使用临时状态目录。已编译并运行原生窗口，检查真实会话载入、项目搜索、详情打开、技术信息展开、分类和退出。
+演示截图来自原生 SwiftUI 视图，不是 HTML 设计稿；其中数据为合成数据。
+[宽窗口](desktop-demo.png) · [窄窗口](desktop-compact.png)。
+真实终端聚焦、macOS 自动化授权、桌面/手机推送、外部摘要模型、其他系统版本尚未实测。
+
+生成演示截图（会短暂打开演示窗口并自动退出）：
+
+```sh
+build/Wherewasi.app/Contents/MacOS/Wherewasi --demo --render-demo /tmp/wherewasi-desktop.png
+build/Wherewasi.app/Contents/MacOS/Wherewasi --demo --compact --render-demo /tmp/wherewasi-desktop-compact.png
+```

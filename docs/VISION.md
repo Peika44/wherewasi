@@ -38,6 +38,7 @@ machine, and check on them from a laptop or a phone.
 | Status | Accurate state for every session: waiting on you, your turn, running, limited, ended |
 | Cards | Goal, what was done, what it's stuck on, the decision it needs and its options |
 | Ideas | Catch a thought in one step, filed under the right project, shown when you return |
+| Local window | Optional macOS cards over the same local inbox; no remote execution |
 | Getting back | Jump to the agent's terminal; later, answer it without switching |
 | Notifications | Desktop and phone, only when something changed, never noisy |
 
@@ -93,3 +94,9 @@ wherewasi 帮一个人同时管好几个 coding agent，只回答三个问题：
 
 加新功能前，先过一遍上面的检查清单。当前优先级是：先修可靠性和默认隐私，再补诊断能力，邀请少量用户真实试用一周。
 执行清单见 [社区 alpha 计划](COMMUNITY_ALPHA.md)，之后再决定版本发布和功能扩展。
+
+## Approved local window (December 2026)
+
+The optional macOS card window is now in scope at the user's request. It reuses existing state and hooks,
+keeps useful recaps, and only offers terminal return when a target is recorded. It is a view of the inbox,
+not an agent launcher or remote client. See [MACOS_APP.md](MACOS_APP.md).

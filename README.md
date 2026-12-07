@@ -42,6 +42,20 @@ wherewasi · codex · 有新回复 (更新于 1m 前)
 
 The card is written in the language you use with the agent.
 
+## Native macOS window
+
+An optional local app shows one card per session: recent progress, a concrete next step, and a return button
+when a terminal target is available. Search by task, project or agent; expand details only when needed.
+Useful recaps are shown as progress plus next step. Pure title-generation records are hidden by default.
+
+```bash
+python3 tools/build_macos.py       # from this checkout; requires Apple's Command Line Tools
+open build/Wherewasi.app           # or double-click it in Finder
+```
+
+This is a developer build for macOS 13+: keep the checkout and build-time Python installation in place.
+It uses the same local state as the CLI and adds no server or model calls. [Details and verification](docs/MACOS_APP.md).
+
 ## Catch a thought before it's gone
 
 When you're deep in one task, an idea about another one comes up. If you don't write it down right away,
