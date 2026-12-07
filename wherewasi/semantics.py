@@ -5,7 +5,7 @@ No I/O, model calls or additional transcript collection.
 import os
 import re
 
-from .text import has_cjk, find_question, find_options, strip_md, strip_wrappers, trunc
+from .text import has_cjk, find_question, find_options, strip_md, strip_wrappers, trunc, recap_parts
 
 # Claude Code notification types that always mean you have something to do.
 ACTION_NOTICES = {"permission_prompt": ("请在会话中批准或拒绝授权请求", "Approve or deny the permission request"),
@@ -27,7 +27,7 @@ def is_zh(sess) -> bool:
 
 def brief(text, limit=100):
     """One sentence rather than a flattened paragraph, bounded even without punctuation."""
-    line = next((strip_md(x).strip() for x in (text or "").splitlines() if x.strip()), "")
+    line = next((strip_md(x).strip() for x in (readable_reply(text) or "").splitlines() if x.strip()), "")
     return trunc(re.split(r"(?<=[。！？!?])\s*|(?<=\.)\s+", line, maxsplit=1)[0], limit)
 
 
@@ -94,14 +94,26 @@ def task_title(sess):
     # Prefer the latest user request; the original goal is only a fallback.
     recent_user = next((m.get("text") for m in reversed(sess.get("recent") or [])
                         if m.get("role") == "user" and m.get("text")), "")
-    return brief(strip_wrappers(sess.get("last_user") or recent_user or
-                               current_card(sess).get("goal") or sess.get("goal") or ("未命名任务" if is_zh(sess) else "Untitled task")), 72)
+    for candidate in (sess.get("last_user"), recent_user, current_card(sess).get("goal"), sess.get("goal")):
+        candidate = strip_wrappers(candidate or "")
+        if not candidate or candidate.startswith(("Write a brief catch-up for a user returning to this task.",
+                                                  "You are a helpful assistant.", "你是代码审查者，只读，不改代码。")):
+            continue
+        return brief(candidate, 72)
+    reply = readable_reply(latest_reply(sess.get("recent")))
+    recap, _ = recap_parts(reply)
+    title = re.split(r"[，；;]", recap or reply, maxsplit=1)[0]
+    title = re.sub(r"^当前正(?:在)?", "", title)
+    return brief(title or ("未命名任务" if is_zh(sess) else "Untitled task"), 48)
 
 
 def progress(sess, state):
     if state == "working":
         return ("正在处理最近任务" if is_zh(sess) else "Working on the latest task"), "progress"
     card = current_card(sess)
+    recap, _ = recap_parts(latest_reply(sess.get("recent")))
+    if recap:
+        return trunc(recap, 240), "progress"
     done = brief(card.get("done"), 180)
     ask = action(sess)[0]
     if done and done != brief(ask, 180):
@@ -111,3 +123,40 @@ def progress(sess, state):
     if reply and brief(reply, 180) != brief(ask, 180):
         return brief(reply, 180), "reply"
     return ("暂无可用进展摘要" if is_zh(sess) else "No progress summary yet"), "progress"
+
+
+def auxiliary_reason(sess):
+    """Hide only recognized generated helper sessions, never all headless agents.
+
+    Classification is reversible (show-all includes them) and uses existing data.
+    A generic assistant prompt alone is insufficient: require helper-shaped output.
+    """
+    prompt = (sess.get('goal') or sess.get('last_user') or '').strip()
+    if prompt.startswith('Write a brief catch-up for a user returning to this task.'):
+        reply = readable_reply(latest_reply(sess.get('recent')))
+        return '' if len(reply.strip()) > 20 else '空的自动摘要'
+    if prompt.startswith('You are a helpful assistant.'):
+        data = structured_reply(latest_reply(sess.get('recent')))
+        if data and set(data) <= {'title', 'description'} and 'title' in data:
+            return '自动生成的会话标题'
+    return ''
+
+
+def structured_reply(value):
+    import json
+    try:
+        parsed = json.loads((value or '').strip())
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def readable_reply(value):
+    """Unwrap known textual output, without turning arbitrary JSON into a task."""
+    data = structured_reply(value)
+    if data is None:
+        return value
+    for field in ('summary', 'description', 'message'):
+        if isinstance(data.get(field), str):
+            return data[field]
+    return '返回了结构化结果，请在原会话查看'

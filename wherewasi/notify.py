@@ -64,6 +64,8 @@ def send(title: str, body: str, key: str = "") -> None:
 
 def for_session(sess: dict, in_hook: bool = False) -> None:
     """Tell every configured backend. in_hook: we're inside an agent's hook, so nothing may wait on the network."""
+    if semantics.auxiliary_reason(sess):
+        return
     cfg = store.load_config()
     mode = cfg.get("notify", "all")
     status = semantics.status(sess)
@@ -109,8 +111,8 @@ def push_message(sess: dict, detail: str = "minimal"):
     if detail != "full":
         return "wherewasi", line
     body = semantics.action(sess)[0] or card.get("done") or line
-    opts = card.get("options") or []
-    if card.get("decide") and opts:
+    request, opts = semantics.action(sess)
+    if request and opts:
         body += "\n" + "\n".join(f"{i}) {o}" for i, o in enumerate(opts, 1))
     return line, body[:2000]
 
@@ -146,12 +148,12 @@ def push_session(sess: dict, cfg=None) -> bool:
     """Push one session's state, once per change and at most every PUSH_GAP seconds. True if it was sent."""
     try:
         cfg = cfg or store.load_config()
-        if not sess or not cfg.get("ntfy_topic"):
+        if not sess or semantics.auxiliary_reason(sess) or not cfg.get("ntfy_topic"):
             return False
         status = semantics.status(sess)
         if status not in ("needs_you", "idle"):
             return False
-        decide = (sess.get("card") or {}).get("decide") or sess.get("waiting_reason") or ""
+        decide = semantics.action(sess)[0]
         signature = f"{status}|{decide}"
         token = store.claim_push(sess["key"], signature, time.time(), PUSH_GAP)
         if not token:

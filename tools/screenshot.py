@@ -35,11 +35,15 @@ async def render():
     from wherewasi.app import WatchApp
     out = ROOT / "docs"
     for filename, size, details in (("watch.svg", (118, 34), False),
+                                    ("watch-reply.svg", (118, 34), False),
                                     ("watch-narrow.svg", (48, 32), False),
                                     ("watch-details.svg", (118, 34), True)):
         app = WatchApp(interval=60)
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
+            if filename == "watch-reply.svg":
+                app.inbox.select("codex:notify")
+                await pilot.pause()
             if details:
                 await pilot.press("d")
                 await pilot.pause()

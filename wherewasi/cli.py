@@ -62,6 +62,8 @@ def live_status(sess: dict) -> str:
 def inbox(show_all: bool = False):
     rows = []
     for sess in store.load_sessions().values():
+        if not show_all and semantics.auxiliary_reason(sess):
+            continue
         st = live_status(sess)
         if not show_all and st == "ended":
             continue

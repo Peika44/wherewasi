@@ -152,14 +152,44 @@ _REQUEST = re.compile(
 _OPTION = re.compile(r"^\s*(?:[-*•]|\d+[.)、]|[A-Da-d][.)、])\s+(.+)$")
 
 
+def recap_parts(value):
+    """Display a useful recap, excluding its UI footer; separate the explicit next step."""
+    value = (value or "").strip()
+    try:
+        data = json.loads(value)
+        if isinstance(data, dict) and isinstance(data.get("summary"), str):
+            value = data["summary"]
+    except (ValueError, TypeError):
+        pass
+    if not re.match(r"^recap\s*[:：]", value, re.I) and "下一步：" not in value and "Next step:" not in value:
+        return "", ""
+    value = re.sub(r"^recap\s*[:：]\s*", "", value, flags=re.I)
+    value = re.sub(r"\s*\(turn off recaps in /config\)\s*$", "", value, flags=re.I)
+    parts = re.split(r"(?:下一步|Next step)\s*[:：]\s*", value, maxsplit=1, flags=re.I)
+    progress = parts[0].strip()
+    action = parts[1].strip() if len(parts) == 2 else ""
+    # Agent-owned plans and explicit no-op instructions are not user actions.
+    if re.match(r"^(?:我(?:会|将|来|先)|接下来我|无需|不需要|不用|暂不|没有待办|I(?:'ll| will)|We will|No action)", action, re.I):
+        action = ""
+    # A labeled next step still needs an actual action, not "none" or speculation.
+    if action and not re.search(r"选择|确认|提供|输入|授权|批准|信任|打开|安装|运行|检查|点击|\b(?:choose|confirm|provide|enter|approve|trust|open|install|run|check|click)\b", action, re.I):
+        action = ""
+    return progress, action
+
+
 def find_question(text: str):
     """Return (question, line_index) for the ask in the last lines of an agent message."""
+    recap, next_step = recap_parts(text)
+    if next_step:
+        return trunc(next_step, 220), -1
     lines = [l for l in (text or "").splitlines() if l.strip()]
     for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1):
         line = strip_md(lines[i])
         if not line:
             continue
         if lines[i].lstrip().startswith((">", "`")):
+            continue
+        if re.search(r"你想.*的话|如果.*(?:需要|想)|\bif you (?:want|need)\b", line, re.I):
             continue
         request = _REQUEST.search(line)
         # A question followed by concrete alternatives is an explicit choice.
@@ -200,7 +230,8 @@ def heuristic_card(goal: str, recent) -> dict:
     question, qi = find_question(last_asst)
     options = find_options(last_asst, qi)
 
-    done = first_meaningful_line(last_asst)
+    recap, _ = recap_parts(last_asst)
+    done = recap or first_meaningful_line(last_asst)
     if question and done == question:
         done = ""
     if not done and tools:

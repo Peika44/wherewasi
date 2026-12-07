@@ -19,21 +19,25 @@ Scope and priorities: [docs/VISION.md](docs/VISION.md) · [Community alpha plan]
 
 ```
 $ wwi
- #  STATUS     AGO  AGENT  PROJECT         NEXT
- 1  WAITING     3m  codex  oura            这半年有没有便血或黑便、明显体重下降？
- 2  YOUR TURN   1m  claude stock_tracking  改完 TrendCheck.swift 的止盈计算
- 3  RUNNING    12s  claude blog            … 把 RSS 改成全文输出
+需要你处理
+ 1  选择通知去重方案
+    需处理 · 请选择下一步方案：
+    wherewasi · codex · 已等 3m
+可查看
+ 2  改进通知设置
+    有新回复 · 已改成只在需要你时提醒。
+    wherewasi · codex · 更新于 1m 前
+进行中
+ 3  调整中英文窄屏布局
+    进行中 · 正在处理最近任务
+    wherewasi · claude · 更新于 12s 前
 
-$ wwi show 1
-oura · codex · WAITING (3m)
-~/Documents/side_project/oura
+$ wwi show 2
+wherewasi · codex · 有新回复 (更新于 1m 前)
 
-目标      加睡眠目标、每周总结和肠胃记录
-刚做完    确认现有睡眠日记和标签可以复用
-要你决定  这半年有没有便血或黑便、明显体重下降？
-            1) 没有这些情况
-            2) 有其中一种或多种
-            3) 不确定
+最近任务    改进通知设置
+已有进展    已改成只在需要你时提醒。
+需要你做    未识别到明确待办
 ```
 
 The card is written in the language you use with the agent.
@@ -134,9 +138,12 @@ terminal.
 ![wwi watch: sessions grouped by status on the left, the selected session's card on the right](docs/watch.svg)
 
 Sessions waiting on you are on the left, grouped by status. The selected session's card is on the right.
-Click a row to select it and double-click it to jump to that agent, or use the keys in the bottom bar.
+Rows lead with the latest task, a short action or progress line, and a labeled wait/update time.
+A new reply is not automatically an action or a completed task. Click a row to select it and double-click
+it to jump to that agent, or use the keys in the bottom bar.
 `1`–`9` jump straight to that row. `i` files an idea under the selected session's project, and `a` also shows
-ended and old sessions. Below 100 columns the card goes under the list.
+ended and old sessions. `d` expands paths, session IDs and summary metadata; PageUp/PageDown scrolls
+the card. Below 100 columns the card goes under the list. See [state semantics and rendered examples](docs/TUI_SEMANTICS.md).
 
 The panel uses [Textual](https://textual.textualize.io); nothing else in wherewasi does. `wwi watch --plain`
 is a lighter curses version of the same panel.

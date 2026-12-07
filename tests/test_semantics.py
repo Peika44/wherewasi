@@ -166,6 +166,7 @@ class Semantics(unittest.TestCase):
         self.assertTrue(all(text.display_width(row) <= 40 for row in rows))
 
 
+@unittest.skipUnless(__import__("importlib.util", fromlist=["find_spec"]).find_spec("textual"), "textual is not installed")
 class Render(unittest.TestCase):
     setUp = Semantics.setUp
     turn = Semantics.turn

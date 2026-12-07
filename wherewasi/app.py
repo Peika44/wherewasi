@@ -365,7 +365,7 @@ class WatchApp(App):
     .sep {{ color: {LINE}; margin: 1 0 0 0; }}
     .ideas-title {{ height: auto; }}
     .idea {{ height: auto; padding: 0 0 0 1; }}
-    #msg {{ height: 1; color: {GREY}; }}
+    #msg {{ height: auto; max-height: 5; color: {GREY}; }}
     .resume {{ height: auto; margin: 1 0; }}
     InboxScreen.narrow .field {{ layout: vertical; margin: 0 0 1 0; }}
     InboxScreen.narrow .option {{ margin: 0; }}
