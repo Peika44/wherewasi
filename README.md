@@ -274,6 +274,15 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 `wwi phone setup` 会把通知推到手机上的 ntfy app，默认只说“哪个项目在等你”，不带问题原文。具体步骤见上面的
 “Run it on an always-on Mac”一节。
 
+### Private task panel (local validation preview)
+
+A browser card workspace can create tasks in locally registered projects, show recaps and saved replies,
+continue managed tasks, and stop them. Existing terminal sessions stay read-only. It listens only on
+loopback and requires a token; private-network deployment is a separate step.
+
+Try it without model calls: `python3 tools/preview_remote.py`, then open `http://127.0.0.1:8766`.
+Use the temporary demo key `local-preview-only`. See [setup, scope and validation](docs/REMOTE_PANEL.md).
+
 ## License
 
 MIT

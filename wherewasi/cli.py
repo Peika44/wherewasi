@@ -483,6 +483,9 @@ def cmd_clear(args) -> int:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['remote']:
+        from .remote import main as remote_main
+        return remote_main(argv[1:])
 
     # Hooks and the worker take raw argv (Codex appends a JSON payload; --chain carries a command).
     if argv[:1] == ["hook"] and len(argv) >= 2:

@@ -24,3 +24,6 @@ wwi = "wherewasi.cli:main"
 
 [tool.setuptools]
 packages = ["wherewasi"]
+
+[tool.setuptools.package-data]
+wherewasi = ["web/*.html", "web/*.css", "web/*.js"]

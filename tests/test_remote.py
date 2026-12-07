@@ -1,0 +1,141 @@
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.client import HTTPConnection
+from unittest.mock import patch
+
+from wherewasi import remote
+
+
+class Remote(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = patch.dict(os.environ, {'WWI_HOME': tmp.name, 'WWI_NOTIFY': 'off'})
+        self.env.start(); self.addCleanup(self.env.stop)
+        self.path = Path(tmp.name)
+        self.project = remote.register('测试项目', tmp.name)
+
+    def create(self, **kw):
+        return remote.submit(dict(kind='create', project=self.project, agent='codex', prompt='检查布局', requestId='a'*32, **kw))
+
+    def row(self, task):
+        with remote.db() as c:
+            return remote.task_row(c, task)
+
+    def fake(self, code):
+        return lambda task: [sys.executable, '-u', '-c', code]
+
+    def finish(self, tid):
+        remote.worker(tid, self.fake("import sys,json; p=sys.stdin.read(); print(json.dumps({'type':'thread.started','thread_id':'fake-session'})); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'已检查布局。\\n\\n'+p}}))"))
+
+    def test_idempotency_and_project_exclusion(self):
+        first = self.create()
+        self.assertEqual(self.create()['task'], first['task'])
+        with self.assertRaises(remote.Conflict):
+            remote.submit(dict(kind='create', project=self.project, agent='codex', prompt='不同内容', requestId='a'*32))
+        with self.assertRaises(remote.Conflict):
+            remote.submit(dict(kind='create', project=self.project, agent='codex', prompt='另一任务', requestId='b'*32))
+        remote.register('改名', str(self.path))  # Must not delete a referenced project.
+        self.assertEqual(self.row(first['task'])['name'], '改名')
+
+    def test_real_subprocess_resume_clear_reply_and_stale_version(self):
+        tid = self.create()['task']; self.finish(tid)
+        task = self.row(tid)
+        self.assertEqual(task['state'], 'idle'); self.assertIn('检查布局', task['reply'])
+        request = dict(kind='send', task=tid, version=task['version'], prompt='继续检查', requestId='b'*32)
+        remote.submit(request)
+        self.assertEqual(self.row(tid)['reply'], '')
+        self.assertEqual(remote.submit(request)['state'], 'queued')
+        with self.assertRaises(remote.Conflict):
+            remote.submit(dict(request, requestId='c'*32))
+        self.finish(tid)
+        self.assertIn('继续检查', self.row(tid)['reply'])
+        with remote.db() as c:
+            self.assertTrue(all(r[0] == '' for r in c.execute('SELECT prompt FROM commands')))
+
+    def test_stop_running_process(self):
+        tid = self.create()['task']
+        thread = threading.Thread(target=remote.worker, args=(tid, self.fake('import sys,time;sys.stdin.read();time.sleep(30)')))
+        thread.start()
+        self.addCleanup(lambda: thread.join(5))
+        end = time.time()+5
+        while self.row(tid)['state'] != 'running' and time.time()<end:
+            time.sleep(.02)
+        task = self.row(tid)
+        remote.submit(dict(kind='stop',task=tid,version=task['version'],requestId='s'*32))
+        thread.join(6)
+        self.assertFalse(thread.is_alive()); self.assertEqual(self.row(tid)['state'], 'stopped')
+
+    def test_crash_not_replayed(self):
+        tid=self.create()['task']
+        with remote.db() as c:
+            c.execute("UPDATE tasks SET state='running' WHERE id=?", (tid,))
+            c.execute("UPDATE commands SET state='running'")
+        remote.worker(tid, lambda _: self.fail('must not replay'))
+        self.assertEqual(self.row(tid)['state'], 'uncertain')
+        remote.close_task(tid)
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+
+    def test_detached_worker_finishes_after_dispatcher_exits(self):
+        fake = self.path / 'codex'
+        fake.write_text('#!' + sys.executable + '\nimport sys,time,json\nsys.stdin.read()\ntime.sleep(.3)\nprint(json.dumps({"type":"thread.started","thread_id":"test-detached"}))\nprint(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"已完成模拟执行"}}))\n')
+        fake.chmod(0o700)
+        tid = self.create()['task']
+        with patch.dict(os.environ, {'PATH': str(self.path) + os.pathsep + os.environ['PATH']}):
+            subprocess.run([sys.executable, '-c', 'from wherewasi.remote import dispatch; dispatch()'], check=True)
+        deadline = time.monotonic() + 8
+        while self.row(tid)['state'] in ('queued', 'running') and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(self.row(tid)['state'], 'idle')
+        self.assertEqual(self.row(tid)['session'], 'test-detached')
+
+    def test_project_process_lock_prevents_new_worker(self):
+        tid=self.create()['task']
+        with remote.task_lock(self.project,project=True):
+            remote.worker(tid,lambda _: self.fail('project still busy'))
+            with self.assertRaises(remote.Conflict):
+                remote.close_task(tid)
+        self.assertEqual(self.row(tid)['state'], 'queued')
+
+    def test_agent_arguments_preserve_input_boundary(self):
+        args=remote.agent_argv(dict(agent='codex',session='abc'))
+        self.assertIn('resume',args);self.assertEqual(args[-1],'-')
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',args)
+        args=remote.agent_argv(dict(agent='claude',session='abc'))
+        self.assertIn('manual',args);self.assertNotIn('--dangerously-skip-permissions',args)
+
+    def test_permission_failure_and_reply_parser(self):
+        sid, reply, err=remote.parse_event('claude',dict(type='result',session_id='abc',result='需要授权',permission_denials=[{}]))
+        self.assertEqual(sid,'abc');self.assertEqual(reply,'需要授权');self.assertTrue(err)
+        self.assertEqual(remote.parse_event('codex',dict(type='item.completed',item=dict(type='command_execution',text='secret')))[1],'')
+
+    def test_invalid_requests(self):
+        for value in ([],{},dict(kind='create',requestId='x'*32,project='/tmp',agent='shell',prompt='rm')):
+            with self.assertRaises(ValueError):remote.submit(value)
+
+    def test_http_auth_origin_and_asset(self):
+        server=remote.ThreadingHTTPServer(('127.0.0.1',0),remote.Handler)
+        server.origin=f'http://127.0.0.1:{server.server_port}';server.secret='test-secret'
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        def request(method,path,headers=None,body=None):
+            conn=HTTPConnection('127.0.0.1',server.server_port)
+            conn.request(method,path,body=body,headers=headers or {});response=conn.getresponse();out=(response.status,response.read());conn.close();return out
+        self.assertEqual(request('GET','/')[0],200)
+        self.assertEqual(request('GET','/api/snapshot')[0],401)
+        auth={'Authorization':'Bearer test-secret'}
+        self.assertEqual(request('GET','/api/snapshot',auth)[0],200)
+        self.assertEqual(request('GET','/api/snapshot',dict(auth,Origin='https://evil.test'))[0],403)
+        self.assertEqual(request('GET','/',{'Host':'evil.test'})[0],403)
+        self.assertEqual(request('POST','/api/command',auth,'[]')[0],400)
+        payload=dict(kind='create',project=self.project,agent='codex',prompt='测试',requestId='a'*32)
+        self.assertEqual(request('POST','/api/command',auth,json.dumps(payload))[0],200)
+        snapshot=json.loads(request('GET','/api/snapshot',auth)[1])
+        self.assertNotIn('path',snapshot['projects'][0]);self.assertEqual(len(snapshot['tasks']),1)
