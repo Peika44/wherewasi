@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import threading
 import time
 import unittest
 from http.client import HTTPConnection
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wherewasi import remote
 
@@ -62,6 +63,18 @@ class Remote(unittest.TestCase):
         self.assertIn('继续检查', self.row(tid)['reply'])
         with remote.db() as c:
             self.assertTrue(all(r[0] == '' for r in c.execute('SELECT prompt FROM commands')))
+
+    def test_exited_but_unreaped_group_counts_as_stopped(self):
+        process = Mock(pid=4242)
+        with patch.object(remote.os, 'killpg', side_effect=[None, PermissionError, PermissionError, ProcessLookupError]):
+            self.assertTrue(remote.terminate_group(process))
+
+    def test_group_that_stays_out_of_reach_is_uncertain(self):
+        clock = iter(range(1000))
+        with patch.object(remote.os, 'killpg', side_effect=PermissionError), \
+                patch.object(remote.time, 'monotonic', side_effect=lambda: next(clock)), \
+                patch.object(remote.time, 'sleep'):
+            self.assertFalse(remote.terminate_group(Mock(pid=4242)))
 
     def test_stop_running_process(self):
         tid = self.create()['task']
@@ -133,12 +146,430 @@ class Remote(unittest.TestCase):
         self.assertEqual(row['reply'], '现在的情况：都好。')
         self.assertIn('Bash', row['error'])
 
+    def test_turn_ends_while_agent_waits_on_a_background_server(self):
+        # Claude Code prints its result, then waits for a background task (a dev server) that never exits.
+        tid = self.create()['task']
+        with remote.db() as c:
+            c.execute("UPDATE tasks SET agent='claude' WHERE id=?", (tid,))
+        code = "import sys,json,time; sys.stdin.read(); print(json.dumps({'type':'result','session_id':'s1','result':'助手已启动'})); time.sleep(60)"
+        for kind, letter in (('send', 'b'), ('stop', 'c')):
+            with patch.object(remote, 'LINGER_GRACE', .3):
+                thread = threading.Thread(target=remote.worker, args=(tid, self.fake(code)))
+                thread.start()
+                self.addCleanup(lambda t=thread: t.join(10))
+                deadline = time.monotonic() + 8
+                while self.row(tid)['state'] != 'idle' and time.monotonic() < deadline:
+                    time.sleep(.05)
+                row = self.row(tid)
+                self.assertEqual(row['state'], 'idle')
+                self.assertEqual(row['reply'], '助手已启动')
+                self.assertIn('后台进程', row['error'])
+                self.assertTrue(thread.is_alive())  # the leftover process is not killed on its own
+                remote.submit(dict(kind=kind, task=tid, version=row['version'], prompt='下一轮', requestId=letter*32))
+                thread.join(10)
+                self.assertFalse(thread.is_alive())  # the next prompt or a stop frees the task
+            if kind == 'send':
+                self.assertEqual(self.row(tid)['state'], 'queued')
+                remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'result','session_id':'s1','result':'第二轮'}))"))
+                self.assertEqual(self.row(tid)['reply'], '第二轮')
+                with remote.db() as c:
+                    c.execute("UPDATE tasks SET state='queued' WHERE id=?", (tid,))
+                    c.execute("INSERT INTO commands VALUES(?,?,?,?,?,?,?)", ('d'*32, '', tid, 'send', 'x', 'queued', time.time()))
+            else:
+                self.assertEqual(self.row(tid)['state'], 'stopped')
+
     def test_failed_agent_says_why_from_stderr(self):
         tid = self.create()['task']
         remote.worker(tid, self.fake("import sys; sys.stdin.read(); sys.stderr.write(\"Error: option '--permission-mode <mode>' argument 'manual' is invalid.\\n\"); sys.exit(1)"))
         row = self.row(tid)
         self.assertEqual(row['state'], 'failed')
         self.assertIn("argument 'manual' is invalid", row['error'])
+
+    def test_failed_turn_with_session_can_receive_another_prompt(self):
+        tid = self.create()['task']
+        remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'thread.started','thread_id':'s'})); print(json.dumps({'type':'turn.failed','error':{'message':'response too long'}})); sys.exit(1)"))
+        row = self.row(tid)
+        self.assertEqual(row['state'], 'failed')
+        remote.submit(dict(kind='send', task=tid, version=row['version'], prompt='请简短总结', requestId='b'*32))
+        self.finish(tid)
+        self.assertEqual(self.row(tid)['state'], 'idle')
+
+    def test_unsafe_or_sessionless_tasks_cannot_resume(self):
+        tid = self.create()['task']
+        for state, session in [('failed', ''), ('uncertain', 's'), ('running', 's'), ('stopped', 's')]:
+            with remote.db() as c:
+                c.execute('UPDATE tasks SET state=?,session=? WHERE id=?', (state, session, tid))
+            with self.assertRaises(remote.Conflict):
+                remote.submit(dict(kind='send', task=tid, version=self.row(tid)['version'], prompt='继续', requestId='b'*32))
+
+    def test_large_output_does_not_lock_conversation(self):
+        for size in (300_000, 4 * 1024 * 1024 + 10):
+            with self.subTest(size=size):
+                tid = self.create()['task']
+                remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'thread.started','thread_id':'s'})); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'x'*%d}}))" % size))
+                row = self.row(tid)
+                self.assertEqual(row['state'], 'idle')
+                self.assertLessEqual(len(row['reply']), 3003)
+                if size == 300_000:
+                    self.assertIn('…', row['reply'])
+                    self.assertFalse(row['error'])
+                else:
+                    self.assertIn('省略', row['error'])
+                remote.submit(dict(kind='send', task=tid, version=row['version'], prompt='简短总结', requestId=('b' if size == 300_000 else 'c')*32))
+                self.finish(tid)
+                # Reset only the isolated test database for the second case.
+                with remote.db() as c:
+                    c.execute('DELETE FROM commands')
+                    c.execute('DELETE FROM tasks')
+
+    def test_oversized_tool_output_is_not_a_reply(self):
+        tid = self.create()['task']
+        code = """import sys,json
+sys.stdin.read()
+print(json.dumps({'type':'thread.started','thread_id':'s'}))
+print(json.dumps({'type':'item.completed','item':{'type':'command_execution','aggregated_output':'x'*4200000}}))
+"""
+        remote.worker(tid, self.fake(code))
+        self.assertEqual(self.row(tid)['state'], 'failed')
+        with remote.db() as c:
+            self.assertEqual(c.execute('SELECT state FROM commands').fetchone()[0], 'failed')
+
+    def test_oversized_claude_result_preserves_metadata(self):
+        import io
+        prefix = b'{"result":"'
+        # Split an escaped quote across the first read. Metadata comes after the text.
+        line = prefix + b'x' * (remote.EVENT_LIMIT - len(prefix)) + b'\\'
+        tail = b'"more","session_id":"abc","type":"result","is_error":true}\nnext\n'
+        stream = io.BytesIO(tail)
+        event = json.loads(remote.compact_event(line, stream))
+        self.assertTrue(remote.turn_ended('claude', event))
+        sid, reply, failure = remote.parse_event('claude', event)
+        self.assertEqual(sid, 'abc')
+        self.assertTrue(failure)
+        self.assertLess(len(reply), 100)
+        self.assertEqual(stream.readline(), b'next\n')
+
+    def test_lingering_child_ignores_term_after_large_result(self):
+        tid = self.create()['task']
+        with remote.db() as c:
+            c.execute("UPDATE tasks SET agent='claude' WHERE id=?", (tid,))
+        code = """import sys,json,time,subprocess
+sys.stdin.read()
+child = subprocess.Popen([sys.executable, '-c',
+    "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); time.sleep(15)"],
+    stdout=subprocess.PIPE)
+child.stdout.readline()
+print(json.dumps({'result':'x'*4200000,'type':'result','session_id':'s'}))
+time.sleep(15)
+"""
+        with patch.object(remote, 'LINGER_GRACE', .1):
+            thread = threading.Thread(target=remote.worker, args=(tid, self.fake(code)))
+            thread.start()
+            self.addCleanup(thread.join, 18)
+            deadline = time.monotonic() + 6
+            while self.row(tid)['state'] != 'idle' and time.monotonic() < deadline:
+                time.sleep(.05)
+            row = self.row(tid)
+            self.assertEqual(row['state'], 'idle')
+            self.assertIn('省略', row['error'])
+            self.assertEqual(row['session'], 's')
+            remote.submit(dict(kind='send', task=tid, version=row['version'], prompt='继续', requestId='b'*32))
+            thread.join(7)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(self.row(tid)['state'], 'queued')
+            remote.worker(tid, self.fake("import sys,json; sys.stdin.read(); print(json.dumps({'type':'result','session_id':'s','result':'继续'}))"))
+            self.assertEqual(self.row(tid)['reply'], '继续')
+
+    def test_detached_pipe_holder_blocks_replay_without_hanging_worker(self):
+        tid = self.create()['task']
+        code = """import sys,json,time,subprocess
+sys.stdin.read()
+subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(7)'], start_new_session=True)
+print(json.dumps({'type':'thread.started','thread_id':'s'}))
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'done'}}))
+print(json.dumps({'type':'turn.completed'}))
+time.sleep(10)
+"""
+        with patch.object(remote, 'LINGER_GRACE', .1):
+            thread = threading.Thread(target=remote.worker, args=(tid, self.fake(code)))
+            thread.start()
+            self.addCleanup(thread.join, 12)
+            deadline = time.monotonic() + 5
+            while self.row(tid)['state'] != 'idle' and time.monotonic() < deadline:
+                time.sleep(.05)
+            row = self.row(tid)
+            self.assertEqual(row['state'], 'idle')
+            remote.submit(dict(kind='send', task=tid, version=row['version'], prompt='继续', requestId='b'*32))
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(self.row(tid)['state'], 'uncertain')
+            remote.worker(tid, lambda _: self.fail('must not replay'))
+            with remote.db() as c:
+                cmd = c.execute("SELECT * FROM commands WHERE kind='send'").fetchone()
+                self.assertEqual((cmd['state'], cmd['prompt']), ('uncertain', ''))
+
+    DONE = ("print(json.dumps({'type':'thread.started','thread_id':'s'}));"
+            "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'done'}}));"
+            "print(json.dumps({'type':'turn.completed'}))\n")
+
+    def start(self, tid, code):
+        thread = threading.Thread(target=remote.worker, args=(tid, self.fake(code)))
+        thread.start()
+        self.addCleanup(thread.join, 15)
+        return thread
+
+    def wait_for(self, check, seconds=8):
+        end = time.monotonic() + seconds
+        while not check() and time.monotonic() < end:
+            time.sleep(.03)
+        self.assertTrue(check())
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def stop(self, tid):
+        return remote.submit(dict(kind='stop', task=tid, version=self.row(tid)['version'], requestId='s'*32))
+
+    def dead_group(self):
+        process = subprocess.Popen(['true'], start_new_session=True)
+        process.wait()
+        return process.pid
+
+    def live_group(self):
+        process = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        self.addCleanup(process.wait); self.addCleanup(process.kill)
+        return process.pid
+
+    def leave_lingering(self, pgid):
+        """A finished turn whose worker died while the agent's leftovers may still run."""
+        tid = self.create()['task']; self.finish(tid)
+        reply = self.row(tid)['reply']
+        with remote.db() as c:
+            c.execute('INSERT INTO leftovers VALUES(?,?,?)', (tid, pgid, reply))
+        return tid
+
+    def send(self, tid, prompt='继续'):
+        return remote.submit(dict(kind='send', task=tid, version=self.row(tid)['version'], prompt=prompt, requestId='b'*32))
+
+    def test_prompt_as_the_lingering_agent_exits_still_ends_its_group(self):
+        tid = self.leave_lingering(1); self.send_as_worker(tid)
+        process = subprocess.Popen(['sh', '-c', 'sleep 30 >/dev/null 2>&1 &'], start_new_session=True)
+        process.wait()  # the agent itself is gone, its child is not
+        self.assertTrue(remote.group_alive(process.pid))
+        remote.linger(tid, process, ())
+        self.assertFalse(remote.group_alive(process.pid))
+        self.assertEqual(self.row(tid)['state'], 'queued')
+
+    def send_as_worker(self, tid):
+        with remote.task_lock(self.project, supervisor=True):
+            return self.send(tid)
+
+    def test_leftovers_without_the_lock_are_not_taken_for_gone(self):
+        for action in ('none', 'stop'):
+            with self.subTest(action):
+                tid = self.leave_lingering(self.live_group())
+                if action == 'stop':
+                    self.stop(tid)
+                remote.worker(tid, lambda _: self.fail('must not start'))
+                self.assertEqual(self.row(tid)['state'], 'uncertain')
+                remote.close_task(tid)
+                with remote.db() as c:
+                    c.execute('DELETE FROM commands')
+
+    def test_no_prompt_is_accepted_or_lost_without_a_supervisor(self):
+        tid = self.leave_lingering(self.live_group())
+        with self.assertRaises(remote.Conflict):
+            self.send(tid)
+        self.assertIn('检查布局', self.row(tid)['reply'])  # the last reply stays
+        self.send_as_worker(tid)  # accepted, then the worker dies
+        remote.worker(tid, lambda _: self.fail('must not start'))
+        self.assertEqual(self.row(tid)['state'], 'uncertain')
+        self.assertRegex(self.row(tid)['reply'], '(?s)继续.*上一轮的回复.*检查布局')
+
+    def test_database_of_an_earlier_build_still_works(self):
+        with remote.db() as c:
+            c.execute('CREATE TABLE lingering(task TEXT PRIMARY KEY)')
+        tid = self.create()['task']; self.finish(tid)
+        self.assertEqual(self.row(tid)['state'], 'idle')
+
+    def test_stop_read_just_before_an_error_still_ends_the_group(self):
+        tid = self.create()['task']
+        pidfile = self.path / 'pid'
+        code = ("import sys,subprocess,time\nsys.stdin.read()\n"
+                "p=subprocess.Popen(['sleep','30'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                f"open({str(pidfile)!r},'w').write(str(p.pid))\ntime.sleep(.5)")
+        real, group = remote.terminate_group, []
+
+        def fails_once(process):
+            group.append(process)
+            if len(group) == 1:
+                process.wait()  # the agent leaves on its own, then the check breaks
+                raise OSError('database is locked')
+            return real(process)
+        with patch.object(remote, 'terminate_group', fails_once):
+            thread = self.start(tid, code)
+            self.wait_for(lambda: pidfile.exists() and pidfile.read_text())
+            self.stop(tid); thread.join(8)
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+        self.wait_for(lambda: self.gone(int(pidfile.read_text())), 3)
+
+    def test_concurrent_or_failing_limit_writes_do_not_cost_the_result(self):
+        errors = []
+
+        def write():
+            try:
+                for _ in range(50):
+                    remote.save_claude_limit({'status': 'allowed'})
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=write) for _ in range(4)]
+        [t.start() for t in threads]; [t.join() for t in threads]
+        self.assertEqual((errors, remote.claude_limit()['status'], list(remote.root().glob('*.tmp'))), ([], 'allowed', []))
+        with patch.object(remote.os, 'replace', side_effect=OSError):
+            remote.save_claude_limit({'status': 'allowed'})
+
+    def test_stop_ends_what_an_already_finished_agent_started(self):
+        tid = self.create()['task']
+        pidfile = self.path / 'pid'
+        # The agent exits at once; its child holds none of its pipes. The stop lands before the turn is recorded.
+        code = ("import sys,json,subprocess\nsys.stdin.read()\n"
+                "p=subprocess.Popen(['sleep','30'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                f"open({str(pidfile)!r},'w').write(str(p.pid))\n" + self.DONE)
+        real, asked = remote.finish_readers, []
+
+        def finish(readers, timeout):
+            result = real(readers, timeout)
+            if not asked:
+                asked.append(self.stop(tid))
+            return result
+        with patch.object(remote, 'finish_readers', finish):
+            remote.worker(tid, self.fake(code))
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+        self.wait_for(lambda: self.gone(int(pidfile.read_text())), 3)
+
+    def test_child_holding_output_after_the_agent_left_is_lingering(self):
+        tid = self.create()['task']
+        real = remote.finish_readers
+        with patch.object(remote, 'finish_readers', lambda readers, timeout: real(readers, min(timeout, .5))):
+            thread = self.start(tid, "import sys,json,subprocess\nsys.stdin.read()\nsubprocess.Popen(['sleep','30'])\n" + self.DONE)
+            self.wait_for(lambda: self.row(tid)['state'] == 'idle')
+            self.assertIn('后台进程', self.row(tid)['error'])
+            self.assertEqual(self.stop(tid)['state'], 'accepted')
+            thread.join(8)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual((self.row(tid)['state'], self.row(tid)['error']), ('stopped', ''))  # and no stale note
+
+    def test_agent_outliving_its_worker_is_reported_not_waited_for(self):
+        tid = self.create()['task']
+        with remote.task_lock(self.project, project=True), remote.task_lock(tid), \
+                patch.object(remote.subprocess, 'Popen') as popen:
+            with remote.task_lock(self.project, supervisor=True):
+                remote.dispatch()
+                self.assertEqual(self.row(tid)['state'], 'queued')  # a worker is looking after it
+            clock = 1000  # whole seconds: a float would round the grace period
+            with patch.object(remote.time, 'monotonic', side_effect=lambda: clock):
+                remote.dispatch()
+                clock += remote.ORPHAN_GRACE - 1
+                remote.dispatch()
+                self.assertEqual(self.row(tid)['state'], 'queued')  # Codex's helper lets go within seconds
+                clock += 1
+                remote.dispatch()
+        popen.assert_not_called()
+        self.assertEqual(self.row(tid)['state'], 'uncertain')
+        with remote.db() as c:
+            self.assertEqual(c.execute('SELECT state,prompt FROM commands').fetchone()[:], ('uncertain', ''))
+
+    def test_lingering_mark_left_by_a_reboot_does_not_cost_a_prompt(self):
+        tid = self.create()['task']; self.finish(tid)
+        with remote.db() as c:
+            c.execute('INSERT INTO leftovers VALUES(?,?,?)', (tid, self.dead_group(), ''))
+            c.execute('UPDATE tasks SET error=? WHERE id=?', (remote.LINGER_NOTE, tid))
+        with patch.object(remote.subprocess, 'Popen') as popen:
+            remote.dispatch()
+        popen.assert_called_once()
+        remote.worker(tid, lambda _: self.fail('nothing to run'))
+        row = self.row(tid)
+        self.assertEqual((row['state'], row['error']), ('idle', ''))
+        self.assertIn('检查布局', row['reply'])
+        remote.submit(dict(kind='send', task=tid, version=row['version'], prompt='继续', requestId='b'*32))
+        self.finish(tid)
+        self.assertIn('继续', self.row(tid)['reply'])
+
+    def test_failed_turn_ends_even_if_codex_stays(self):
+        tid = self.create()['task']
+        with patch.object(remote, 'LINGER_GRACE', .1):
+            thread = self.start(tid, "import sys,json,time\nsys.stdin.read()\nprint(json.dumps({'type':'thread.started','thread_id':'s'}));print(json.dumps({'type':'turn.failed','error':{'message':'no'}}))\ntime.sleep(30)")
+            self.wait_for(lambda: self.row(tid)['state'] == 'failed')
+            self.assertEqual(self.row(tid)['session'], 's')
+            self.stop(tid); thread.join(8)
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+
+    def test_stop_works_while_the_agent_ignores_its_input(self):
+        tid = remote.submit(dict(kind='create', project=self.project, agent='codex', prompt='长' * 6000, requestId='a'*32))['task']
+        with patch.object(remote, 'where_note', return_value='x' * 300000):  # more than any pipe holds
+            thread = self.start(tid, 'import time;time.sleep(30)')
+            self.wait_for(lambda: self.row(tid)['state'] == 'running')
+            time.sleep(.3); self.stop(tid); thread.join(8)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+
+    def test_malformed_event_does_not_hide_a_failure(self):
+        tid = self.create()['task']
+        remote.worker(tid, self.fake("import sys,json\nsys.stdin.read()\nfor e in ({'type':'thread.started','thread_id':'s'},{'type':'item.completed','item':{'type':'agent_message','text':'x'}},{'type':'item.started','item':{'type':[]}},{'type':'turn.failed','error':{'message':'no'}}): print(json.dumps(e))"))
+        self.assertEqual(self.row(tid)['state'], 'failed')
+        with patch.object(remote, 'parse_event', side_effect=TypeError):
+            remote.submit(dict(kind='send', task=tid, version=self.row(tid)['version'], prompt='再来', requestId='b'*32))
+            self.finish(tid)
+        self.assertEqual(self.row(tid)['state'], 'failed')
+
+    def test_result_with_thousands_of_short_strings_is_kept(self):
+        line = json.dumps({'type': 'result', 'permission_denials': [{'tool_input': 'x' * 1000}] * 4300, 'is_error': False,
+                           'session_id': '01a2a703-0c1c-7230-8a97-207608188d8f', 'result': 'done'}).encode() + b'\n'
+        self.assertGreater(len(line), remote.EVENT_LIMIT)
+        stream = io.BytesIO(line)
+        event = json.loads(remote.compact_event(stream.readline(remote.EVENT_LIMIT + 1), stream))
+        self.assertEqual(remote.parse_event('claude', event), ('01a2a703-0c1c-7230-8a97-207608188d8f', 'done', ''))
+
+    def test_sub_agent_text_is_not_progress(self):
+        event = {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'private'}]}}
+        for mark in ({'parent_tool_use_id': 't'}, {'isSidechain': True}):
+            self.assertEqual(remote.progress_event('claude', {**event, **mark}), '')
+
+    def test_progress_is_visible_before_process_finishes(self):
+        tid = self.create()['task']
+        code = "import sys,json,time; sys.stdin.read(); print(json.dumps({'type':'thread.started','thread_id':'s'})); print(json.dumps({'type':'item.started','item':{'type':'command_execution','command':'secret'}})); time.sleep(3); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'完成'}}))"
+        thread = threading.Thread(target=remote.worker, args=(tid, self.fake(code)))
+        thread.start()
+        self.addCleanup(lambda: thread.join(6))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            snap = remote.snapshot()['tasks'][0]
+            if snap['event_at'] and snap['heartbeat']:
+                break
+            time.sleep(.03)
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(snap['state'], 'running')
+        self.assertEqual(snap['progress'], '正在执行：命令')
+        self.assertNotIn('secret', snap['progress'])
+        self.assertGreaterEqual(snap['heartbeat'], snap['started'])
+        version = snap['version']
+        time.sleep(.1)
+        self.assertEqual(self.row(tid)['version'], version)  # heartbeats do not invalidate commands
+        thread.join(6)
+        self.assertEqual(self.row(tid)['state'], 'idle')
+        remote.submit(dict(kind='send', task=tid, version=self.row(tid)['version'], prompt='下一轮', requestId='b'*32))
+        self.assertIsNone(remote.snapshot()['tasks'][0]['progress'])
+
+    def test_progress_only_exposes_public_activity(self):
+        self.assertEqual(remote.progress_event('codex', {'type':'item.completed','item':{'type':'reasoning','text':'private'}}), '')
+        self.assertEqual(remote.progress_event('claude', {'type':'assistant','message':{'content':[{'type':'thinking','thinking':'private'}]}}), '')
+        self.assertEqual(remote.progress_event('claude', {'type':'assistant','message':{'content':[{'type':'tool_use','name':'Read','input':{'path':'private'}}]}}), '正在执行：读取文件')
+        self.assertEqual(remote.progress_event('claude', {'type':'user','message':{'content':[{'type':'tool_result','content':'private'}]}}), '工具已返回，等待 Agent 继续')
+        self.assertEqual(remote.progress_event('claude', {'type':'assistant','message':{'content':[{'type':'text','text':'正在检查布局'}]}}), '正在检查布局')
 
     def test_new_projects_only_under_the_local_root(self):
         with self.assertRaises(ValueError):  # off until set on this machine
