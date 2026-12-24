@@ -184,23 +184,27 @@ def _timestamp(entry: dict) -> float:
 
 def codex_turn_ended(path: str, since: float) -> bool:
     """Did the thread's latest turn finish or get cancelled after `since`? Codex runs no hook for a cancelled turn."""
+    window = 256 * 1024
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 256 * 1024))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            size = os.fstat(f.fileno()).st_size
+            while True:  # the turn's start is in the log too, so this stops within the latest turn
+                f.seek(max(0, size - window))
+                for line in reversed(f.read(window).decode("utf-8", "replace").splitlines()):
+                    if '"event_msg"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        kind = (entry.get("payload") or {}).get("type")
+                    except (ValueError, AttributeError):
+                        continue
+                    if kind in ("task_started", "turn_aborted", "task_complete"):
+                        return kind != "task_started" and _timestamp(entry) > since
+                if window >= size:
+                    return False
+                window *= 4
     except OSError:
         return False
-    for line in reversed(lines):
-        if '"event_msg"' not in line:
-            continue
-        try:
-            entry = json.loads(line)
-            kind = (entry.get("payload") or {}).get("type")
-            if kind in ("task_started", "turn_aborted", "task_complete"):
-                return kind != "task_started" and _timestamp(entry) > since
-        except (ValueError, AttributeError):
-            continue
-    return False
 
 
 def cap_recent(recent, limit: int = MAX_RECENT_CHARS):

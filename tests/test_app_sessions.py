@@ -110,33 +110,51 @@ class AppSessions(unittest.TestCase):
         hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p",
                             "input-messages": [prompt], "last-assistant-message": reply})
 
-    def test_notify_fills_in_a_turn_the_hooks_missed(self):
-        path = self.chat()
-        self.notify_turn("改完剩下的", "已经改好了。")
-        self.assertEqual(store.get_session("codex:" + TID)["turn"], 1)  # the same turn
-        with open(path, "a") as f:
-            for m in (message("user", "下一轮"), message("assistant", "第二个回复")):
-                f.write(json.dumps(m) + "\n")
-        self.notify_turn("下一轮", "第二个回复")
-        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "第二个回复")
+    def test_notify_never_touches_a_hooked_thread(self):
+        self.chat()
+        for status in ("idle", "working", "ended"):
+            store.update_session("codex:" + TID, {"status": status})
+            before = store.get_session("codex:" + TID)
+            for prompt in ("改完剩下的", "别的问题"):
+                self.notify_turn(prompt, "迟到的回复")
+            self.assertEqual(store.get_session("codex:" + TID), before)
         self.for_session.assert_not_called()
 
-    def test_late_notify_leaves_a_cleared_or_newer_turn_alone(self):
-        path = self.chat()
-        self.hook("UserPromptSubmit", path=path, prompt="下一轮")
-        self.notify_turn("改完剩下的", "已经改好了。")
-        s = store.get_session("codex:" + TID)
-        self.assertEqual((s["status"], s["last_user"]), ("working", "下一轮"))
+    def test_notify_only_thread_keeps_its_own_reply_and_stays_cleared(self):
+        path = self.rollout(message("user", "继续"), message("assistant", "A"))
+        self.notify_turn("继续", "A")
+        self.notify_turn("继续", "B")  # the rollout still ends with A
+        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "B")
         self.hook("SessionEnd", path=path, reason="clear")
-        self.notify_turn("下一轮", "ok")
+        self.notify_turn("继续", "B")
         self.assertEqual(store.get_session("codex:" + TID)["status"], "ended")
 
-    def test_reply_from_notify_survives_a_slow_rollout(self):
+    def test_notify_moves_an_old_note_even_for_a_hooked_thread(self):
+        self.chat()
+        store.update_session("claude:" + TID, {"agent": "claude", "note": "旧"})
+        self.notify_turn("改完剩下的", "已经改好了。")
+        self.assertEqual(list(store.load_sessions()), ["codex:" + TID])
+        self.assertEqual(store.get_session("codex:" + TID)["note"], "旧")
+
+    def test_stop_without_its_prompt_event_shows_the_new_turn(self):
         path = self.chat()
-        self.hook("UserPromptSubmit", path=path, prompt="下一轮")
-        self.notify_turn("下一轮", "第二个回复")
+        with open(path, "a") as f:
+            for m in (message("user", "下一轮"), message("assistant", "第二个回复")):
+                f.write(json.dumps(m, ensure_ascii=False) + "\n")
+        self.hook("Stop", path=path)
         card = desktop.snapshot()["cards"][0]
-        self.assertEqual((card["reply"], card["messages"][-2]["text"]), ("第二个回复", "下一轮"))
+        self.assertEqual((card["title"], card["reply"], card["messages"][-1]["text"]), ("下一轮", "第二个回复", "第二个回复"))
+
+    def test_subagent_recognized_late_is_removed(self):
+        path = self.rollout(source={"subagent": "review"})
+        good = Path(path).read_text()
+        Path(path).write_text("{broken")
+        with patch.object(hooks, "spawn_worker"):
+            self.notify_turn("hi", "ok")
+        Path(path).write_text(good)
+        hooks.work("codex:" + TID, 1, True)
+        self.assertEqual(store.load_sessions(), {})
+        self.for_session.assert_not_called()
 
     def test_quitting_the_app_mid_turn_does_not_bring_back_the_old_reply(self):
         path = self.chat()
@@ -210,6 +228,8 @@ class AppSessions(unittest.TestCase):
         event("task_complete", "2020-01-01T00:00:00.000Z")  # an earlier turn's end says nothing about this one
         self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
         event("turn_aborted", "2099-01-01T00:00:00.000Z")
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "world_state", "payload": "x" * 600_000}) + "\n")  # a large entry after it
         card = desktop.snapshot()["cards"][0]
         self.assertEqual((card["status"], card["messages"][-1]), ("idle", {"role": "user", "text": "再来"}))
         self.assertEqual((card["reply"], card["progress"]), ("", "这一轮没有回复，可能中途停了"))

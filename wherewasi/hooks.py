@@ -256,7 +256,7 @@ def refile_codex(sid: str, app: str, rollout: str) -> None:
     """Threads were saved as Claude sessions before wherewasi could tell them apart."""
     if store.get_session(f"claude:{sid}"):
         store.merge_session(f"claude:{sid}", f"codex:{sid}", {
-            "agent": "codex", "app": app, "rollout_path": rollout, "transcript_path": None})
+            "agent": "codex", "app": app, "hooked": bool(app), "rollout_path": rollout, "transcript_path": None})
 
 
 def handle_codex_hook(payload: dict, rollout: str):
@@ -269,9 +269,12 @@ def handle_codex_hook(payload: dict, rollout: str):
     refile_codex(sid, "chatgpt", rollout)
     store.append_event({"agent": "codex", "event": event, "key": key})
     if event == "SessionEnd":
+        if not store.get_session(key):
+            return None
+        store.update_session(key, {"hooked": True})
         if payload.get("reason") != "clear":
             app_unloaded(key, now)
-        elif store.get_session(key):
+        else:
             store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now}, incr_turn=True)
         return None
     if event not in ("UserPromptSubmit", "Stop"):
@@ -290,9 +293,12 @@ def handle_codex_hook(payload: dict, rollout: str):
         store.update_session(key, {**fields, "status": "working", "last_user": prompt, "card": {}, "asked_at": now},
                              defaults={"goal": prompt}, incr_turn=True)
     else:
-        sess = store.update_session(key, {**fields, "status": "idle"})
+        missed = (store.get_session(key) or {}).get("status") != "working"  # no prompt event: we don't know the question
+        sess = store.update_session(key, {**fields, "status": "idle", **({"last_user": "", "asked_at": 0} if missed else {})},
+                                    incr_turn=missed)
         spawn_worker(key, sess.get("turn", 0), do_notify=False)
     return None
+
 
 def find_codex_rollout(thread_id: str):
     if not thread_id:
@@ -337,10 +343,6 @@ def ignored_codex_thread(rollout) -> bool:
     return _is_subagent(codex_meta(rollout))
 
 
-def _last_input(payload: dict) -> str:
-    return next((m for m in reversed(payload.get("input-messages") or []) if isinstance(m, str) and strip_wrappers(m)), "")
-
-
 def handle_codex(payload: dict) -> None:
     if payload.get("type") != "agent-turn-complete":
         return
@@ -355,13 +357,10 @@ def handle_codex(payload: dict) -> None:
             store.delete_session(key)
         return
     app = codex_app(rollout) or current.get("app") or ""  # a rollout we can't read now doesn't make it a terminal
-    if app and current.get("hooked"):
-        # Its hooks report turns too. Take only what they missed: the end of the running turn, or a turn they
-        # never saw. Anything else is a turn already recorded, or a late word from an earlier one.
-        same = trunc(strip_wrappers(_last_input(payload)), 300) == current.get("last_user")
-        if current.get("status") == "ended" or same != (current.get("status") == "working"):
-            return
     refile_codex(tid, app, rollout)
+    current = store.get_session(key) or {}
+    if app and current.get("hooked"):
+        return  # one source per thread: notify can come late, and would undo what the hooks said since
     cwd = payload.get("cwd") or os.getcwd()
     inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
@@ -391,7 +390,6 @@ def handle_codex(payload: dict) -> None:
         "branch": git_branch(cwd) or None,  # None: not written outside a repo
         "rollout_path": rollout,
         "app": app,
-        "asked_at": 0,  # recent holds this turn's reply already
     }
     sess = store.update_session(key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True)
     spawn_worker(key, sess["turn"], do_notify=not app)  # the ChatGPT app notifies on its own
@@ -428,9 +426,6 @@ def finished_codex_turn(sess: dict, delay: float):
         if (recent and recent[-1]["role"] == "assistant" and (not asked or trunc(said, 300) == asked)
                 and answered_at >= (sess.get("asked_at") or 0)):  # the same question may have been asked before
             return first_user, recent
-    saved = sess.get("recent") or []
-    if (not sess.get("asked_at") and saved and saved[-1]["role"] == "assistant"):
-        return first_user, saved  # notify brought the reply; the rollout is only behind
     if asked and not (recent and recent[-1]["role"] == "user" and trunc(said, 300) == asked):
         recent = recent + [{"role": "user", "text": asked}]
     return first_user, recent
@@ -446,6 +441,9 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     defaults = {}
     # Read the origin once: the same answer decides what this thread is and whether a model may see it.
     meta = codex_meta(sess["rollout_path"]) if sess.get("rollout_path") else {}
+    if not sess.get("hooked") and _is_subagent(meta):  # the same, for a helper's thread
+        store.delete_session(key)
+        return
     if not sess.get("app") and _is_desktop(meta):  # unreadable when the turn came in, readable now
         sess = store.update_session(key, {"app": "chatgpt"}, if_turn=turn) or {**sess, "app": "chatgpt"}
         do_notify = False
@@ -454,7 +452,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         first_user, recent = read_claude_transcript(sess["transcript_path"])
         goal = goal or trunc(first_user, 300)
         defaults["goal"] = trunc(first_user, 300)
-    elif sess.get("app") == "chatgpt" and sess.get("rollout_path"):
+    elif sess.get("hooked") and sess.get("rollout_path"):  # notify brings the reply with it; hooks don't
         first_user, recent = finished_codex_turn(sess, delay)
         goal = goal or trunc(first_user, 300)
         defaults["goal"] = trunc(first_user, 300)

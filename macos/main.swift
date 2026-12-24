@@ -215,7 +215,7 @@ struct CardDetail: View {
             scroller
             Divider()
             footer.padding(.horizontal, 26).padding(.vertical, 14)
-        }.frame(width: 640, height: 680).background(paper).foregroundColor(ink)
+        }.frame(width: 640, height: 720).background(paper).foregroundColor(ink)
     }
     @ViewBuilder var scroller: some View {
         // Rendering to a file can't draw a scroll view's contents.
@@ -247,15 +247,15 @@ struct CardDetail: View {
         }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
     }
     var status: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Label(verdict(card).title, systemImage: verdict(card).symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
             if card.hasAction {
-                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 3).help(card.action)
+                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 2).help(card.action)
                 ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
                     Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled).lineLimit(fullPrompt ? nil : 1).help(option)
-                        .padding(.horizontal, 10).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                        .padding(.horizontal, 10).padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
                 }
-                if !fullPrompt && (card.action.count > 90 || card.options.contains { $0.count > 36 }) {
+                if !fullPrompt && (card.action.count > 60 || card.options.contains { $0.count > 36 }) {
                     Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11))
                 }
             }
@@ -282,12 +282,13 @@ struct CardDetail: View {
     /// short: keep a long prompt of yours from pushing the reply off the first screen.
     func bubble(_ message: Message, short: Bool = false) -> some View {
         let mine = message.role == "user"
-        let long = message.text.count > 220 || message.text.filter { $0 == "\n" }.count > 5
+        let lines = card.hasAction ? 2 : 5  // the ask above already takes room
+        let long = message.text.count > lines * 40 || message.text.filter { $0 == "\n" }.count >= lines
         return VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
             Text(mine ? "你" : card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
             VStack(alignment: .leading, spacing: 8) {
                 Text(mine ? AttributedString(message.text) : markdown(message.text)).font(.system(size: 13)).foregroundColor(ink).lineSpacing(4).textSelection(.enabled)
-                    .lineLimit(mine && long && short ? 5 : nil)
+                    .lineLimit(mine && long && short ? lines : nil)
                 if mine && long && short { Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11)) }
                 if message.text.contains("\n…\n") { Text("中间省略了一段，完整内容在原会话里。").font(.system(size: 11)).foregroundColor(muted) }
             }.padding(13).background(mine ? statusTint("working").opacity(0.13) : Color.white).cornerRadius(11)
@@ -410,7 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let card = self.model.cards.first(where: { $0.id == id }) else { return }
                     self.window.minSize = .zero
                     self.window.contentView = NSHostingView(rootView: CardDetail(card: card, model: self.model).preferredColorScheme(.light))
-                    self.window.setContentSize(NSSize(width: 640, height: 680))
+                    self.window.setContentSize(NSSize(width: 640, height: 720))
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
