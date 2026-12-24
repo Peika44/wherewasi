@@ -15,7 +15,7 @@ class LocalReplyTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        env = patch.dict(os.environ, WWI_HOME=tmp.name)
+        env = patch.dict(os.environ, WWI_HOME=tmp.name, CODEX_HOME=tmp.name)
         env.start()
         self.addCleanup(env.stop)
         self.sid = 'ca9e84bc-0e9a-4efa-b0fc-32b7d90eebad'
@@ -135,3 +135,37 @@ else:
             self.assertEqual(local_reply._executable(store.get_session(key), env), str(self.exe.resolve()))
             self.log.write_text(json.dumps({'payload': {'id': self.sid, 'cli_version': '0.170.0'}}))
             self.assertEqual(local_reply._executable(store.get_session(key), env), 'fallback')
+
+    def test_shared_service_only_for_idle_matching_thread(self):
+        import socket
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, socket.socket(socket.AF_UNIX) as server:
+            path = Path(tmp) / 'app-server-control/app-server-control.sock'
+            path.parent.mkdir()
+            server.bind(str(path))
+            sess = store.get_session(self.session('codex'))
+            env = {'CODEX_HOME': tmp}
+            thread = {'id': self.sid, 'status': {'type': 'idle'}, 'cwd': str(self.root)}
+            with patch.object(local_reply, '_read_thread', return_value=thread):
+                self.assertEqual(local_reply._codex_route(sess, env), ['--remote', 'unix://' + str(path)])
+                thread['status']['type'] = 'active'
+                with self.assertRaisesRegex(ValueError, '未发送'):
+                    local_reply._codex_route(sess, env)
+                thread['status']['type'] = 'idle'
+                thread['cwd'] = '/other'
+                with self.assertRaisesRegex(ValueError, '项目目录'):
+                    local_reply._codex_route(sess, env)
+                thread['status']['type'] = 'notLoaded'
+                self.assertEqual(local_reply._codex_route(sess, env), [])
+                thread['id'] = 'other'
+                with self.assertRaisesRegex(ValueError, '不匹配'):
+                    local_reply._codex_route(sess, env)
+
+    def test_shared_hook_preserves_single_reply(self):
+        key = self.session('codex')
+        def record(*args):
+            store.update_session(key, {'recent': [{'role': 'user', 'text': 'hi'},
+                                                  {'role': 'assistant', 'text': 'ok'}]}, incr_turn=True)
+            return 'ok'
+        with patch.object(local_reply, 'run_agent', record):
+            self.assertEqual(local_reply.send(key, 1, 'hi'), {'ok': True, 'message': ''})
+        self.assertEqual(store.get_session(key)['turn'], 2)

@@ -65,6 +65,7 @@ def _problem(detail, code, stage):
     # only known categories and the exit code, never raw subprocess logs.
     detail = detail.lower()
     reasons = (
+        (('already has an active writer', 'thread-store conflict'), '原窗口持有会话，请在原窗口继续'),
         (('already in use', 'already active', 'already running', 'thread is busy', 'locked by'), '原会话正在使用，请等本轮完成'),
         (('not logged in', 'unauthorized', '401 ', 'login required', 'authentication failed', 'invalid api key'), '登录已失效，请在原客户端重新登录'),
         (('rate limit', 'usage limit', 'quota', '429 '), '使用额度或请求频率已达上限'),
@@ -129,6 +130,59 @@ def _read_result(agent, sid, output, diagnostics, code):
     raise _problem(detail + ' ' + diagnostics.read().decode('utf-8', 'replace'), code, stage)
 
 
+def _read_thread(path, sid):
+    """Ask only for metadata. Never attach to a thread or send the prompt during discovery."""
+    from websockets.sync.client import unix_connect
+
+    with unix_connect(str(path), open_timeout=3, close_timeout=1, proxy=None) as ws:
+        deadline = time.monotonic() + 5
+
+        def call(number, method, params):
+            request = dict(method=method, params=params)
+            if number:
+                request['id'] = number
+            ws.send(json.dumps(request))
+            if number:
+                while time.monotonic() < deadline:
+                    response = json.loads(ws.recv(timeout=max(0, deadline - time.monotonic())))
+                    if response.get('id') == number:
+                        if 'error' in response:
+                            raise RuntimeError('Codex metadata unavailable')
+                        return response['result']
+                raise TimeoutError
+
+        call(1, 'initialize', {'clientInfo': {'name': 'wherewasi', 'version': '0.1.0'}})
+        call(None, 'initialized', {})
+        return call(2, 'thread/read', {'threadId': sid, 'includeTurns': False})['thread']
+
+
+def _codex_route(sess, env):
+    # The terminal can retain exclusive write ownership even between turns.
+    # Route once, before stdin is sent. Never retry an ambiguous delivery.
+    home = Path(env.get('CODEX_HOME') or Path.home() / '.codex')
+    path = home / 'app-server-control/app-server-control.sock'
+    if not path.is_socket():
+        return []
+    if path.stat().st_uid != os.getuid():
+        raise ValueError('本机 Codex 服务不属于当前用户，未发送。')
+    try:
+        thread = _read_thread(path, sess['session_id'])
+        state = thread['status']['type']
+    except ImportError:
+        raise ValueError('本机缺少 websockets 依赖，未发送。') from None
+    except Exception:
+        raise ValueError('无法读取本机 Codex 会话状态，未发送。请检查原窗口。') from None
+    if thread.get('id') != sess['session_id']:
+        raise ValueError('本机 Codex 会话不匹配，未发送。')
+    if state == 'notLoaded':
+        return []
+    if state != 'idle':
+        raise ValueError('原窗口正在处理或等待确认，未发送。请等本轮结束。')
+    if thread.get('cwd') and os.path.realpath(thread['cwd']) != os.path.realpath(sess['cwd']):
+        raise ValueError('原会话的项目目录已经变化，未发送。')
+    return ['--remote', 'unix://' + str(path)]
+
+
 def run_agent(sess, prompt, lock, timeout=1800):
     env = dict(os.environ, WWI_INTERNAL='1')
     env['PATH'] = os.pathsep.join([str(Path.home() / '.local/bin'), '/opt/homebrew/bin',
@@ -138,7 +192,7 @@ def run_agent(sess, prompt, lock, timeout=1800):
     if not exe:
         raise ValueError(f'找不到本机 {agent} 命令。')
     # Keep the CLI's own permissions. Never type into a terminal that could be back at a shell.
-    args = ([exe, 'exec', 'resume', sid, '--json', '-'] if agent == 'codex' else
+    args = ([exe, 'exec', 'resume', *_codex_route(sess, env), sid, '--json', '-'] if agent == 'codex' else
             [exe, '-p', '--resume', sid, '--output-format', 'json'])
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         with subprocess.Popen(args, cwd=sess['cwd'], env=env, stdin=subprocess.PIPE,
@@ -187,5 +241,10 @@ def send(key, turn, prompt):
         ), if_turn=turn, incr_turn=True,
             unless=lambda s: s.get('status') != sess.get('status') or s.get('cwd') != sess.get('cwd'))
         if not updated:
+            # A shared daemon runs its own notification hooks. A matching turn
+            # is already recorded; never append it twice or flag it as a race.
+            latest = store.get_session(key) or {}
+            if latest.get('turn') == turn + 1 and (latest.get('recent') or [])[-2:] == recent[-2:]:
+                return dict(ok=True, message='')
             return dict(ok=True, message='已收到回复，但原会话也有更新，未覆盖新消息。', reply=reply)
         return dict(ok=True, message='')
