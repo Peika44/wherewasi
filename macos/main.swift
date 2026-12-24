@@ -204,6 +204,7 @@ struct CardDetail: View {
 
 struct InboxView: View {
     @ObservedObject var model: InboxModel
+    @ObservedObject var notebook: Notebook
     let groups = ["needs_you", "idle", "working", "ended"]
     var body: some View {
         HStack(spacing: 0) {
@@ -215,12 +216,24 @@ struct InboxView: View {
                     nav("needs_you", "需要你处理", "hand.raised")
                     nav("idle", "有新进展", "text.bubble")
                     nav("working", "进行中", "circle.dotted")
+                    Divider().padding(.vertical, 6)
+                    nav("notebook", "备忘录", "note.text")
                 }
                 Spacer()
                 Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() })).toggleStyle(.checkbox).font(.system(size: 11))
                 Text(model.demo ? "演示数据 · 不执行真实跳转" : "仅在本机读取 · 不上传会话") .font(.system(size: 10)).foregroundColor(muted)
                 if model.hidden > 0 { Text("已隐藏 \(model.hidden) 条辅助记录").font(.system(size: 11)).foregroundColor(muted) }
             }.padding(24).frame(width: 225).background(Color(red: 0.91, green: 0.93, blue: 0.90))
+            if model.filter == "notebook" {
+                NotebookView(book: notebook, demo: model.demo)
+            } else {
+                inbox
+            }
+        }.foregroundColor(ink).preferredColorScheme(.light)
+            .sheet(item: $model.selected) { CardDetail(card: $0, model: model) }
+    }
+    private var inbox: some View {
+        Group {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 7) {
@@ -253,12 +266,11 @@ struct InboxView: View {
                     }.padding(1).padding(.bottom, 20)
                 }
             }.padding(28).background(paper)
-        }.foregroundColor(ink).preferredColorScheme(.light)
-            .sheet(item: $model.selected) { CardDetail(card: $0, model: model) }
+        }
     }
     func nav(_ status: String, _ title: String, _ symbol: String) -> some View {
         Button { model.filter = status } label: {
-            HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text("\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
+            HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text(status == "notebook" ? "" : "\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
                 .font(.system(size: 12, weight: model.filter == status ? .semibold : .regular))
                 .padding(11).background(model.filter == status ? Color.white.opacity(0.85) : Color.clear).cornerRadius(8)
                 .contentShape(RoundedRectangle(cornerRadius: 8))  // the whole row is clickable, not just its text
@@ -270,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var item: NSStatusItem!
     let model = InboxModel()
+    lazy var notebook = Notebook(demo: model.demo)
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         let appMenu = NSMenuItem(); menu.addItem(appMenu)
@@ -280,12 +293,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (title, action, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
             editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
+        editMenu.insertItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z", at: 0)
+        let redo = editMenu.insertItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z", at: 1)
+        redo.keyEquivalentModifierMask = [.command, .shift]
         editItem.submenu = editMenu; menu.addItem(editItem)
         NSApp.mainMenu = menu
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1130, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         if CommandLine.arguments.contains("--compact") { window.setContentSize(NSSize(width: 850, height: 680)) }
         window.title = "wherewasi"; window.minSize = NSSize(width: 850, height: 600)
-        window.contentView = NSHostingView(rootView: InboxView(model: model))
+        if model.demo && CommandLine.arguments.contains("--notebook") { model.filter = "notebook" }
+        window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook))
         window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "◧ 0"

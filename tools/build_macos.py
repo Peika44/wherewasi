@@ -29,7 +29,8 @@ def main():
     cache = ROOT / 'build' / 'swift-cache'
     cache.mkdir(exist_ok=True)
     subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', platform.machine() + '-apple-macosx13.0', '-module-cache-path', str(cache),
-                    str(ROOT / 'macos' / 'main.swift'), '-o', str(executable),
+                    str(ROOT / 'macos' / 'main.swift'), str(ROOT / 'macos' / 'Notebook.swift'),
+                    str(ROOT / 'macos' / 'NotebookView.swift'), '-o', str(executable),
                     '-framework', 'AppKit', '-framework', 'SwiftUI'], check=True)
     (resources / 'bridge.json').write_text(json.dumps({'python': sys.executable, 'source': str(ROOT)}))
     (resources / 'demo.json').write_bytes((ROOT / 'macos' / 'demo.json').read_bytes())
