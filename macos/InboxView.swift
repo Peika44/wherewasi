@@ -57,7 +57,15 @@ private struct Sidebar: View {
             nav("all", "全部会话", "tray")
             nav("needs_you", "需要你处理", "hand.raised")
             nav("working", "进行中", "circle.dotted")
-            nav("idle", "有新进展", "text.bubble")
+            nav("unread", "未读回复", "envelope")
+            nav("idle", "已回复与空闲", "text.bubble")
+            if let address = UserDefaults.standard.string(forKey: "remotePanelURL"),
+               let url = URL(string: address), url.scheme == "https", url.host != nil {
+                Link(destination: url) {
+                    Label("远程面板", systemImage: "arrow.up.right.square")
+                        .font(.system(size: 13)).padding(.horizontal, 11).frame(height: 32)
+                }.help("在浏览器中打开远程面板")
+            }
             Divider().padding(.vertical, 9)
             HStack {
                 section("个人")
@@ -120,6 +128,7 @@ private struct Sidebar: View {
         switch status {
         case "notebook": count = book.notes.count
         case "tasks": count = book.pendingCount
+        case "unread": count = model.cards.filter(model.unread).count
         default: count = model.cards.filter { status == "all" || $0.status == status }.count
         }
         return Button {
@@ -141,6 +150,7 @@ private struct Sidebar: View {
 private struct SessionsView: View {
     @ObservedObject var model: InboxModel
     @AppStorage("useCardGrid") private var grid = false
+    @State private var showEnded = false
     private let groups = ["needs_you", "working", "idle", "ended"]
     private var filtering: Bool { !model.query.isEmpty || model.project != nil }
     private var projects: [String] { Set(model.cards.map(\.project)).sorted() }
@@ -188,7 +198,13 @@ private struct SessionsView: View {
                     LazyVStack(alignment: .leading, spacing: 21) {
                         ForEach(groups, id: \.self) { status in
                             if let cards = grouped[status] {
-                                group(status, cards)
+                                if status == "ended" && !filtering {
+                                    DisclosureGroup("已结束 · \(cards.count)", isExpanded: $showEnded) {
+                                        group(status, cards).padding(.top, 8)
+                                    }.font(.callout).foregroundColor(muted)
+                                } else {
+                                    group(status, cards)
+                                }
                             }
                         }
                     }.padding(1).padding(.bottom, 16)
@@ -203,7 +219,7 @@ private struct SessionsView: View {
                 ProgressView("正在读取本地会话…")
             } else {
                 Image(systemName: filtering ? "magnifyingglass" : "tray").font(.largeTitle)
-                Text(filtering ? "没有找到匹配的会话" : model.filter == "needs_you" ? "目前没有待办" : "暂无会话").font(.headline)
+                Text(filtering ? "没有找到匹配的会话" : model.filter == "needs_you" ? "目前没有待办" : model.filter == "unread" ? "已读完所有回复" : "暂无会话").font(.headline)
                 if filtering {
                     Button("清空搜索和项目筛选") { model.clearSearch() }
                 } else if model.filter != "all" {
@@ -217,7 +233,7 @@ private struct SessionsView: View {
 
     func group(_ status: String, _ cards: [SessionCard]) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            if model.filter == "all" {
+            if model.filter == "all" && (status != "ended" || filtering) {
                 HStack(spacing: 7) {
                     Circle().fill(statusTint(status)).frame(width: 7, height: 7)
                     Text(label(status)).font(.system(size: 13, weight: .semibold))
@@ -246,6 +262,9 @@ private struct SessionRow: View {
             Button { model.selected = card } label: {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
+                        if model.unread(card) {
+                            Circle().fill(Color.blue).frame(width: 7, height: 7).accessibilityLabel("未读")
+                        }
                         Text(card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(statusTint(card.status))
                         Text(card.project).lineLimit(1).truncationMode(.middle)
                         Spacer()
@@ -257,6 +276,7 @@ private struct SessionRow: View {
                         .foregroundColor(card.hasAction ? statusTint(card.status) : muted)
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain).help("查看会话详情")
+            SessionPin(card: card, model: model)
             if card.canReturn {
                 Button { model.jump(card) } label: {
                     Image(systemName: model.jumping == card.id ? "ellipsis" : "arrow.up.right")

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct Message: Codable, Equatable { let role, text: String }
 struct SessionCard: Codable, Identifiable, Equatable {
@@ -8,6 +9,7 @@ struct SessionCard: Codable, Identifiable, Equatable {
     let cwd, source, note, auxiliary: String
     let canReturn: Bool
     let returnReason: String
+    var turn: Int? = nil
     var reply: String? = nil
     var agentLabel: String? = nil
     var messages: [Message]? = nil
@@ -18,6 +20,13 @@ struct SessionCard: Codable, Identifiable, Equatable {
 }
 
 extension SessionCard {
+    // Relative time and edits to a note do not constitute a new reply.
+    var replyVersion: String? {
+        guard status == "idle", !latestReply.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(latestReply.utf8))
+        return "\(turn ?? 0):" + Data(digest).base64EncodedString()
+    }
+
     func matches(status: String, project: String?, query: String) -> Bool {
         guard status == "all" || self.status == status, project == nil || project == self.project else { return false }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)

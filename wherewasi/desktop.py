@@ -63,7 +63,7 @@ def snapshot(show_all=False):
         view = cli.card_view(state, sess)
         can_return, return_reason = return_target(sess)
         progress, source = semantics.progress(sess, state)
-        cards.append(dict(id=sess['key'], title=semantics.task_title(sess), project=view['project'],
+        cards.append(dict(id=sess['key'], turn=sess.get('turn', 0), title=semantics.task_title(sess), project=view['project'],
                           agent=view['agent'], status=state, time=view['ago'], progress=progress,
                           progressLabel='最近回复（节选）' if source == 'reply' else '已有进展',
                           reply='' if semantics.unanswered(sess, state) else

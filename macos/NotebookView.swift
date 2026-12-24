@@ -121,8 +121,15 @@ struct NotebookView: View {
                         Text(memo.name).font(.headline).lineLimit(1)
                         Text(memo.body.split(maxSplits: 1, whereSeparator: \.isNewline).first.map(String.init) ?? "暂无正文")
                             .font(.callout).lineLimit(1).foregroundColor(muted)
-                        Text(memo.updated, format: .dateTime.month().day().hour().minute())
-                            .font(.system(size: 10)).foregroundColor(muted)
+                        HStack(spacing: 5) {
+                            Text(memo.updated, format: .dateTime.month().day().hour().minute())
+                            Spacer(minLength: 0)
+                            let pending = book.tasks(in: memo.id).filter { !$0.done }.count
+                            if pending > 0 {
+                                Label("\(pending)", systemImage: "checklist").foregroundColor(forest)
+                                    .help("还有 \(pending) 项待办")
+                            }
+                        }.font(.system(size: 10)).foregroundColor(muted)
                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                         .background(book.selection == memo.id ? sage : Color.clear)
                         .cornerRadius(9).contentShape(Rectangle())

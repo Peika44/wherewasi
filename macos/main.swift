@@ -22,8 +22,27 @@ final class InboxModel: ObservableObject {
     var onCount: ((Int) -> Void)?
     var timer: Timer?
     let demo = CommandLine.arguments.contains("--demo")
+    @Published private(set) var pinned = Set(UserDefaults.standard.stringArray(forKey: "pinnedSessions") ?? [])
+    @Published private var seen = UserDefaults.standard.dictionary(forKey: "seenReplies") as? [String: String] ?? [:]
+    func togglePin(_ card: SessionCard) {
+        if pinned.contains(card.id) { pinned.remove(card.id) } else { pinned.insert(card.id) }
+        if !demo { UserDefaults.standard.set(Array(pinned), forKey: "pinnedSessions") }
+    }
+    func unread(_ card: SessionCard) -> Bool {
+        guard let version = card.replyVersion else { return false }
+        return seen[card.id] != version
+    }
+    func markRead(_ card: SessionCard) {
+        guard let version = card.replyVersion, seen[card.id] != version else { return }
+        seen[card.id] = version
+        if !demo { UserDefaults.standard.set(seen, forKey: "seenReplies") }
+    }
     var filtered: [SessionCard] {
-        cards.filter { $0.matches(status: filter, project: project, query: query) }
+        let matches = cards.filter {
+            (filter != "unread" || unread($0)) &&
+            $0.matches(status: filter == "unread" ? "all" : filter, project: project, query: query)
+        }
+        return matches.filter { pinned.contains($0.id) } + matches.filter { !pinned.contains($0.id) }
     }
     func clearSearch() {
         query = ""
@@ -122,8 +141,9 @@ func label(_ status: String) -> String {
     switch status {
     case "needs_you": return "需要你处理"
     case "working": return "进行中"
-    case "ended": return "会话结束"
-    default: return "有新进展"
+    case "ended": return "已结束"
+    case "unread": return "未读回复"
+    default: return "已回复与空闲"
     }
 }
 
@@ -159,17 +179,32 @@ func markdown(_ text: String) -> AttributedString {
     return out
 }
 
+struct SessionPin: View {
+    let card: SessionCard
+    @ObservedObject var model: InboxModel
+    var body: some View {
+        let active = model.pinned.contains(card.id)
+        Button { model.togglePin(card) } label: {
+            Image(systemName: active ? "pin.fill" : "pin")
+                .foregroundColor(active ? forest : muted).frame(width: 24, height: 24)
+        }.buttonStyle(.plain).help(active ? "取消置顶" : "置顶到分组最前")
+            .accessibilityLabel(active ? "取消置顶" : "置顶会话")
+    }
+}
+
 struct SessionTile: View {
     let card: SessionCard
     @ObservedObject var model: InboxModel
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
+                if model.unread(card) { Circle().fill(Color.blue).frame(width: 7, height: 7).accessibilityLabel("未读") }
                 Text(card.origin).font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 8).padding(.vertical, 5).background(paper).cornerRadius(5)
                 Text(card.project).font(.system(size: 12)).foregroundColor(muted).lineLimit(1)
                 Spacer()
                 Text(card.time).font(.system(size: 11)).foregroundColor(muted)
+                SessionPin(card: card, model: model)
             }
             Button { model.selected = card } label: {
                 Text(card.title).font(.system(size: 19, weight: .semibold)).foregroundColor(ink)
@@ -227,6 +262,11 @@ struct CardDetail: View {
             footer.padding(.horizontal, 26).padding(.vertical, 14)
         }.frame(width: 640, height: min(720, (NSApp.mainWindow?.screen?.visibleFrame.height ?? 820) - 84))
             .background(paper).foregroundColor(ink).tint(forest)
+            .onAppear { if NSApp.isActive { model.markRead(card) } }
+            .onChange(of: card.replyVersion) { _ in if NSApp.isActive { model.markRead(card) } }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                model.markRead(card)
+            }
             .onChange(of: card.latestReply) { _ in copied = false }
     }
     @ViewBuilder var scroller: some View {
@@ -243,6 +283,7 @@ struct CardDetail: View {
                 Text(card.origin).font(.system(size: 11, weight: .semibold)).padding(.horizontal, 8).padding(.vertical, 4).background(Color.white).cornerRadius(5)
                 Text("\(card.project) · \(card.time)").font(.system(size: 12)).foregroundColor(muted).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                SessionPin(card: card, model: model)
                 Button { model.selected = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }
                     .buttonStyle(.borderless).keyboardShortcut(.cancelAction).help("关闭").accessibilityLabel("关闭")
             }
@@ -299,7 +340,7 @@ struct CardDetail: View {
 
     @ViewBuilder var conversation: some View {
         let all = card.messages ?? []
-        if let question = all.last(where: { $0.role == "user" }) {
+        if let question = all.last(where: { $0.role == "user" }), question.text != card.title {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("你的提问").font(.callout.weight(.medium)).foregroundColor(muted)

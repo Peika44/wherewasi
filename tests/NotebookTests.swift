@@ -67,6 +67,16 @@ struct NotebookTests {
         precondition(inProgress.latestReply.isEmpty)
         precondition(!inProgress.memo.body.contains("旧回复"))
         precondition(inProgress.memo.body.contains(inProgress.messages!.last!.text))
+        precondition(inProgress.replyVersion == nil)
+        var answered = SessionCard(id: "session", title: "t", project: "p", agent: "a", status: "idle",
+            time: "", progress: "", progressLabel: "", action: "", hasAction: false, options: [],
+            cwd: "", source: "", note: "", auxiliary: "", canReturn: false, returnReason: "", turn: 1, reply: "ok")
+        let version = answered.replyVersion
+        precondition(version != nil)
+        answered.turn = 2
+        precondition(answered.replyVersion != version)
+        answered.messages = [Message(role: "user", text: "next")]
+        precondition(answered.replyVersion == nil)
         try checklistTests(root: root.appendingPathComponent("tasks"), card: action)
         print("Notebook, checklist and session tests passed")
     }
