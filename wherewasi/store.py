@@ -98,6 +98,21 @@ def delete_session(key) -> None:
             _save_sessions(sessions)
 
 
+def merge_session(old_key, new_key) -> None:
+    """Drop a row saved under the wrong key, moving its note to the right one (joined if both have one)."""
+    with locked():
+        sessions = load_sessions()
+        old, new = sessions.get(old_key), sessions.get(new_key)
+        if old is None or new is None:
+            return
+        notes = [n for n in (new.get("note"), old.get("note")) if n]
+        if old.get("note"):
+            new["note"] = "\n".join(dict.fromkeys(notes))
+            new["note_at"] = max(new.get("note_at") or 0, old.get("note_at") or 0)
+        del sessions[old_key]
+        _save_sessions(sessions)
+
+
 def delete_older_than(days: float) -> int:
     cutoff = time.time() - days * 86400
     with locked():

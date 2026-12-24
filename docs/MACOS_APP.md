@@ -23,9 +23,14 @@ open build/Wherewasi.app
 ## 卡片与 recap
 
 - 默认按需要你处理、有新进展、进行中分组；支持搜索任务、项目或 agent。
-- 点击任务标题或“查看详情”查看进展、待办、选项和笔记。
+- 点击卡片看详情：最上面写要不要你做什么，下面按“你说 / 它回”显示最近一轮，更早的对话可以展开，打开按钮固定在底部。
+- 卡片左上角写明对话在哪里：Claude Code、Codex（终端），或 Claude app、ChatGPT app（桌面 app）。
+  - 桌面 app 的会话来自同一套 hooks：Claude app 里的 Claude Code 会话，和 ChatGPT app 里在本机运行的 Codex 线程。
+    只存在云端的普通聊天（claude.ai、ChatGPT 网页）不在本机，读不到。
+  - ChatGPT app 的线程只列出，不弹通知，内容也不交给外部模型写摘要。
+  - 按钮用 app 自己的链接打开对应的对话。这些链接没有公开文档，app 更新后可能失效；找不到对话时只打开 app 并说明。
 - 路径、session ID 和摘要来源放在“技术详情”中。
-- 不可定位的会话显示“需手动返回”，悬停或查看详情可见原因。关闭的 pane / 不存在的 tty 不提供返回按钮。
+- 不可定位的会话直接显示原因。关闭的 pane / 不存在的 tty 不提供返回按钮。
   有定位信息仍可能因权限、终端关闭或位置过期而失败，错误会留在窗口中。
 - 只有用户点击返回按钮才调用原有终端聚焦功能；不发 prompt、不在卡片里替用户回答。
 - 纯标题生成记录默认隐藏，可以勾选“包含辅助与历史记录”找回；不删除数据。
@@ -44,7 +49,7 @@ bridge 不接受任意命令、路径或 URL 来执行，不运行服务、不�
 
 测试使用临时状态目录。已编译并运行原生窗口，检查真实会话载入、项目搜索、详情打开、技术信息展开、分类和退出。
 演示截图来自原生 SwiftUI 视图，不是 HTML 设计稿；其中数据为合成数据。
-[宽窗口](desktop-demo.png) · [窄窗口](desktop-compact.png)。
+[宽窗口](desktop-demo.png) · [窄窗口](desktop-compact.png) · [详情](desktop-detail.png)。
 真实终端聚焦、macOS 自动化授权、桌面/手机推送、外部摘要模型、其他系统版本尚未实测。
 
 生成演示截图（会短暂打开演示窗口并自动退出）：
@@ -52,4 +57,7 @@ bridge 不接受任意命令、路径或 URL 来执行，不运行服务、不�
 ```sh
 build/Wherewasi.app/Contents/MacOS/Wherewasi --demo --render-demo /tmp/wherewasi-desktop.png
 build/Wherewasi.app/Contents/MacOS/Wherewasi --demo --compact --render-demo /tmp/wherewasi-desktop-compact.png
+build/Wherewasi.app/Contents/MacOS/Wherewasi --demo --detail oura --render-demo /tmp/wherewasi-detail.png
 ```
+
+图标 `macos/AppIcon.icns` 由 `swift tools/make_icon.swift macos/AppIcon.icns` 画出，改了图案后重新运行一次即可。

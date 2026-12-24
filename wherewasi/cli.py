@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__, focus, hooks, i18n, install, store, semantics
-from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
+from .text import codex_turn_ended, display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
 LABEL = semantics.LABEL
@@ -96,13 +96,13 @@ def gone_claude_sessions(sessions, live_ttys) -> set:
     newest = {}  # tty -> the session updated last there
     for s in sessions:
         tty = (s.get("term") or {}).get("tty")
-        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+        if s.get("agent") == "claude" and not s.get("app") and s.get("status") != "ended" and tty:
             if tty not in newest or s.get("updated", 0) > newest[tty].get("updated", 0):
                 newest[tty] = s
     gone = set()
     for s in sessions:
         tty = (s.get("term") or {}).get("tty")
-        if s.get("agent") == "claude" and s.get("status") != "ended" and tty:
+        if s.get("agent") == "claude" and not s.get("app") and s.get("status") != "ended" and tty:
             if tty not in live_ttys or newest[tty]["key"] != s["key"]:
                 gone.add(s["key"])
     return gone
@@ -118,8 +118,10 @@ def live_status(sess: dict, gone=frozenset()) -> str:
     if sess.get("key") in gone:
         return "ended"
     since = sess.get("status_since") or 0
+    if status == "working" and sess.get("hooked") and codex_turn_ended(sess.get("rollout_path") or "", since):
+        return "idle"
     watch = None
-    if sess.get("agent") == "codex":
+    if sess.get("agent") == "codex" and not sess.get("hooked"):  # hooks say when a turn starts
         watch = sess.get("rollout_path")
     elif status == "needs_you" and sess.get("waiting_reason"):
         watch = sess.get("transcript_path")
@@ -259,7 +261,7 @@ def cmd_ls(args) -> int:
         for i, st, sess in members:
             # fit() collapses whitespace, so the indent goes on after it
             title = fit(semantics.task_title(sess), width - 4).rstrip()
-            if links and sess.get("term"):
+            if links and (sess.get("term") or sess.get("app")):
                 title = focus.hyperlink(title, focus.url_for(sess["key"]))
             print(f"{i:>2}  " + _color(title, "1"))
             print("    " + _color(fit(LABEL[st], 12).rstrip(), COLOR.get(st, "0")) + " · "
@@ -329,7 +331,7 @@ def cmd_show(args) -> int:
     width = max(40, min(shutil.get_terminal_size((100, 20)).columns, 110))
     title = fit(f"{v['project']} · {v['agent']} · {status_label(st)} ({v['ago']})", width).rstrip()
     title = _color(title, COLOR.get(st, "1"))
-    if focus.links_enabled() and sess.get("term"):
+    if focus.links_enabled() and (sess.get("term") or sess.get("app")):
         title = focus.hyperlink(title, focus.url_for(sess["key"]))
     print(title)
     if getattr(args, "details", False):

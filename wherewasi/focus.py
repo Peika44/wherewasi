@@ -7,6 +7,7 @@ Everything here is best effort: it never raises, and says what it could not do.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
+from pathlib import Path
 
 from . import store
 
@@ -279,8 +281,55 @@ def _activate_app(program: str) -> bool:
         return False
 
 
+# ---------------------------------------------------------------- desktop apps
+
+APPS = {"chatgpt": ("ChatGPT", "com.openai.codex"), "claude": ("Claude", "com.anthropic.claudefordesktop")}
+_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_LOCAL_ID = re.compile("local_" + _ID.pattern)
+
+
+def _claude_app_session(sid: str) -> str:
+    """The Claude app's own id ("local_...") for a Claude Code session, from its session files. "" if unknown."""
+    root = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
+    for p in root.glob("*/*/local_*.json"):
+        try:
+            data = json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("cliSessionId") == sid and _LOCAL_ID.fullmatch(str(data.get("sessionId"))):
+            return data["sessionId"]
+    return ""
+
+
+def app_link(sess: dict):
+    """(url, exact) of a desktop app's conversation. Not exact: it only brings the app's window forward."""
+    sid = str(sess.get("session_id") or "")
+    if sess.get("app") == "chatgpt":
+        return (f"codex://threads/{sid}", True) if _ID.fullmatch(sid) else ("codex://launch", False)
+    local = _claude_app_session(sid) if _ID.fullmatch(sid) else ""
+    return (f"claude://code/continue?session={local}", True) if local else ("claude://code/main-window", False)
+
+
+def _focus_app(sess: dict):
+    name, bundle = APPS[sess["app"]]
+    if sys.platform != "darwin":
+        return False, f"只能在 macOS 上打开 {name}"
+    url, exact = app_link(sess)
+    try:
+        opened = _run(["open", "-b", bundle, url]).returncode == 0
+    except Exception:
+        opened = False
+    if not opened:
+        return False, f"没能打开 {name}，可能没有安装"
+    if not exact:
+        return False, f"已打开 {name}，但没找到这个对话，请在 app 里手动选择"
+    return True, f"{name} app"
+
+
 def focus(sess: dict):
-    """Bring the agent's terminal forward. Returns (ok, where-or-why)."""
+    """Bring the agent's terminal or desktop app forward. Returns (ok, where-or-why)."""
+    if sess.get("app") in APPS:
+        return _focus_app(sess)
     term = sess.get("term") or {}
     if not term:
         return False, "未记录会话终端，无法跳转。请先手动返回原会话；桌面聊天目前没有定位支持。"
