@@ -140,7 +140,7 @@ def read_codex_rollout(path: str, keep: int = 40):
     except (OSError, TypeError):
         return first_user, [], answered_at
     with f:
-        for line in f:
+        for line in _lines(f):
             if '"message"' not in line:  # most of a rollout is tool output: don't parse it
                 continue
             try:
@@ -165,6 +165,14 @@ def read_codex_rollout(path: str, keep: int = 40):
                     recent.append({"role": "assistant", "text": text})
                     answered_at = _timestamp(entry)
     return first_user, cap_recent(list(recent)), answered_at
+
+
+def _lines(f):
+    """The file's lines, as far as it can be read."""
+    try:
+        yield from f
+    except OSError:
+        return
 
 
 def _timestamp(entry: dict) -> float:

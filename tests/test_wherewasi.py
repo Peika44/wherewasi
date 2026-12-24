@@ -389,7 +389,7 @@ class CodexClients(Base):
 
     def test_a_hooked_desktop_turn_is_not_recorded_twice(self):
         store.update_session("codex:d2", {"agent": "codex", "app": "chatgpt", "hooked": True, "status": "idle", "turn": 4,
-                                          "status_since": time.time()})
+                                          "last_user": "hi"})
         codex_rollout("d2", originator="Codex Desktop")
         self.turn("d2")
         self.assertEqual(store.get_session("codex:d2")["turn"], 4)
@@ -879,7 +879,7 @@ class Tmux(Base):
     def test_outside_tmux_go_attaches(self):
         tmux = FakeTmux({"%7": "agents"})
         self.use(tmux, {})
-        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "last_user": "hi"})
         out = io.StringIO()
         out.isatty = lambda: True
         with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(cli.os, "execvp") as execvp, \
@@ -894,7 +894,7 @@ class Tmux(Base):
         """A notification click runs `wwi go` with no tty: attaching is impossible, so select and raise."""
         tmux = FakeTmux({"%7": "agents"})
         self.use(tmux, {})
-        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "last_user": "hi"})
         with mock.patch.object(cli.os, "execvp") as execvp, redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["go", "1"]), 0)
         self.assertFalse(execvp.called)

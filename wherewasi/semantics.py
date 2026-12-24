@@ -107,7 +107,8 @@ def task_title(sess):
 
 def unanswered(sess, state):
     """The turn stopped without a reply: what's saved is the reply to an earlier one."""
-    return state == "idle" and sess.get("status") == "working"
+    recent = sess.get("recent") or [{}]
+    return state == "idle" and (sess.get("status") == "working" or recent[-1].get("role") == "user")
 
 
 def progress(sess, state):

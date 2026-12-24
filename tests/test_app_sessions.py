@@ -114,13 +114,44 @@ class AppSessions(unittest.TestCase):
         path = self.chat()
         self.notify_turn("改完剩下的", "已经改好了。")
         self.assertEqual(store.get_session("codex:" + TID)["turn"], 1)  # the same turn
-        store.update_session("codex:" + TID, {"status_since": 1})
         with open(path, "a") as f:
             for m in (message("user", "下一轮"), message("assistant", "第二个回复")):
                 f.write(json.dumps(m) + "\n")
         self.notify_turn("下一轮", "第二个回复")
         self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "第二个回复")
         self.for_session.assert_not_called()
+
+    def test_late_notify_leaves_a_cleared_or_newer_turn_alone(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="下一轮")
+        self.notify_turn("改完剩下的", "已经改好了。")
+        s = store.get_session("codex:" + TID)
+        self.assertEqual((s["status"], s["last_user"]), ("working", "下一轮"))
+        self.hook("SessionEnd", path=path, reason="clear")
+        self.notify_turn("下一轮", "ok")
+        self.assertEqual(store.get_session("codex:" + TID)["status"], "ended")
+
+    def test_reply_from_notify_survives_a_slow_rollout(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="下一轮")
+        self.notify_turn("下一轮", "第二个回复")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["reply"], card["messages"][-2]["text"]), ("第二个回复", "下一轮"))
+
+    def test_quitting_the_app_mid_turn_does_not_bring_back_the_old_reply(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="再来")
+        self.hook("SessionEnd", path=path, reason="other")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["reply"], card["progress"], card["messages"][-1]["text"]), ("", "这一轮没有回复，可能中途停了", "再来"))
+
+    def test_origin_is_decided_by_one_reading(self):
+        self.rollout()
+        with patch.object(hooks, "spawn_worker"), patch.object(hooks, "codex_meta", return_value={}):
+            self.notify_turn("hi", "ok")
+        with patch.object(hooks, "codex_meta", side_effect=[{}, {"originator": "Codex Desktop"}]):
+            hooks.work("codex:" + TID, 1, False)
+        self.summarize.assert_not_called()
 
     def test_origin_found_late_still_counts(self):
         path = self.rollout()
