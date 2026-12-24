@@ -372,7 +372,14 @@ time.sleep(10)
             with remote.task_lock(self.project, supervisor=True):
                 remote.dispatch()
                 self.assertEqual(self.row(tid)['state'], 'queued')  # a worker is looking after it
-            remote.dispatch()
+            clock = time.monotonic()
+            with patch.object(remote.time, 'monotonic', side_effect=lambda: clock):
+                remote.dispatch()
+                clock += remote.ORPHAN_GRACE - 1
+                remote.dispatch()
+                self.assertEqual(self.row(tid)['state'], 'queued')  # Codex's helper lets go within seconds
+                clock += 1
+                remote.dispatch()
         popen.assert_not_called()
         self.assertEqual(self.row(tid)['state'], 'uncertain')
         with remote.db() as c:

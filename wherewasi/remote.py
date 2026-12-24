@@ -571,18 +571,20 @@ def task_lock(tid, project=False, supervisor=False):
         yield f
 
 
+ORPHAN_GRACE = 30  # seconds; Codex's own end-of-turn helper keeps the locks about 4s after each turn
+_orphans = {}  # task -> when its locks were first seen held with no worker
+
+
 def orphaned(tid, project):
-    """Something still holds this work's locks but no worker is looking after it: the agent inherits the
-    task and project locks, never the supervisor lock. Checked twice, since any fork copies locks briefly."""
-    for wait in (.3, 0):
-        with task_lock(project, supervisor=True) as mine:
-            if mine is None:
-                return False
+    """Something has kept this work's locks for a while and no worker is looking after it: the agent
+    inherits the task and project locks, never the supervisor lock."""
+    with task_lock(project, supervisor=True) as mine:
+        if mine is not None:
             with task_lock(project, project=True) as project_lock, task_lock(tid) as lock:
-                if project_lock is not None and lock is not None:
-                    return False
-        time.sleep(wait)
-    return True
+                if project_lock is None or lock is None:
+                    return time.monotonic() - _orphans.setdefault(tid, time.monotonic()) >= ORPHAN_GRACE
+    _orphans.pop(tid, None)
+    return False
 
 
 EVENT_LIMIT = 4 * 1024 * 1024
