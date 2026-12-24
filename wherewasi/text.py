@@ -40,6 +40,10 @@ PASTE_MARK = "[pasted] "
 LONG_PASTE = 200
 
 
+# Codex Desktop puts a list of attachments before what you typed.
+_ATTACHMENTS = re.compile(r"\A\s*# Files (?:mentioned|pasted|attached)[^\n]*:\n.*?^## My request[^\n]*:[ \t]*\n(?=.*\S)", re.S | re.M)
+
+
 def strip_wrappers(s: str) -> str:
     """Take the agents' wrapper tags out of a user message, keeping what the user actually wrote or pasted.
 
@@ -52,7 +56,8 @@ def strip_wrappers(s: str) -> str:
         body = strip_wrappers(body)
         return PASTE_MARK + body if len(body) > LONG_PASTE and not body.startswith(PASTE_MARK) else body
 
-    s = _BLOCK.sub(repl, s or "")
+    s = _ATTACHMENTS.sub("", s or "", count=1)
+    s = _BLOCK.sub(repl, s)
     # a paste whose closing tag an earlier truncation cut off
     s = _LONE_OPEN.sub(lambda m: PASTE_MARK if len(s) - m.end() > LONG_PASTE else "", s)
     s = _LONE_CLOSE.sub("", s)
@@ -120,6 +125,41 @@ def read_claude_transcript(path: str, keep: int = 40):
                         recent.append({"role": "assistant", "text": b["text"].strip()})
                     elif b.get("type") == "tool_use":
                         recent.append({"role": "tool", "text": _tool_label(b)})
+    return first_user, cap_recent(list(recent))
+
+
+def read_codex_rollout(path: str, keep: int = 40):
+    """(first_user_text, recent_messages) from a Codex rollout, like read_claude_transcript.
+
+    Only what you typed and the final answers: a turn's running commentary is not its reply."""
+    first_user = ""
+    recent = deque(maxlen=keep)
+    if not path or not os.path.exists(path):
+        return first_user, []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if '"message"' not in line:  # most of a rollout is tool output: don't parse it
+                continue
+            try:
+                entry = json.loads(line)
+                item = entry.get("payload") or {}
+                if entry.get("type") != "response_item" or item.get("type") != "message":
+                    continue
+                role = item.get("role")
+                texts = [b.get("text") or "" for b in _blocks(item.get("content"))
+                         if b.get("type") in ("input_text", "output_text", "text")]
+            except Exception:
+                continue
+            if role == "user":
+                text = strip_wrappers("\n".join(t for t in texts if not re.match(r"\s*</?image\b", t)))
+                if not text or text.startswith(("# AGENTS.md instructions", "<")):
+                    continue
+                first_user = first_user or text
+                recent.append({"role": "user", "text": text})
+            elif role == "assistant" and item.get("phase") != "commentary":
+                text = "\n".join(texts).strip()
+                if text:
+                    recent.append({"role": "assistant", "text": text})
     return first_user, cap_recent(list(recent))
 
 
