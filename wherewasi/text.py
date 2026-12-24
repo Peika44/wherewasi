@@ -130,14 +130,16 @@ def read_claude_transcript(path: str, keep: int = 40):
 
 
 def read_codex_rollout(path: str, keep: int = 40):
-    """(first_user_text, recent_messages) from a Codex rollout, like read_claude_transcript.
+    """(first_user_text, recent_messages, time of the last answer) from a Codex rollout.
 
     Only what you typed and the final answers: a turn's running commentary is not its reply."""
-    first_user = ""
+    first_user, answered_at = "", 0.0
     recent = deque(maxlen=keep)
-    if not path or not os.path.exists(path):
-        return first_user, []
-    with open(path, encoding="utf-8", errors="replace") as f:
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except (OSError, TypeError):
+        return first_user, [], answered_at
+    with f:
         for line in f:
             if '"message"' not in line:  # most of a rollout is tool output: don't parse it
                 continue
@@ -161,14 +163,22 @@ def read_codex_rollout(path: str, keep: int = 40):
                 text = "\n".join(texts).strip()
                 if text:
                     recent.append({"role": "assistant", "text": text})
-    return first_user, cap_recent(list(recent))
+                    answered_at = _timestamp(entry)
+    return first_user, cap_recent(list(recent)), answered_at
+
+
+def _timestamp(entry: dict) -> float:
+    try:
+        return datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return 0.0
 
 
 def codex_turn_ended(path: str, since: float) -> bool:
     """Did the thread's latest turn finish or get cancelled after `since`? Codex runs no hook for a cancelled turn."""
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 64 * 1024))
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 256 * 1024))
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return False
@@ -179,9 +189,8 @@ def codex_turn_ended(path: str, since: float) -> bool:
             entry = json.loads(line)
             kind = (entry.get("payload") or {}).get("type")
             if kind in ("task_started", "turn_aborted", "task_complete"):
-                at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
-                return kind != "task_started" and at > since
-        except (ValueError, KeyError, AttributeError, TypeError):
+                return kind != "task_started" and _timestamp(entry) > since
+        except (ValueError, AttributeError):
             continue
     return False
 

@@ -13,7 +13,7 @@ struct SessionCard: Codable, Identifiable {
     var agentLabel: String? = nil
     var messages: [Message]? = nil
     var origin: String { agentLabel ?? agent }
-    var unanswered: Bool { messages?.last?.role == "user" }
+    var unanswered: Bool { (messages ?? []).isEmpty ? (reply ?? "").isEmpty : messages?.last?.role == "user" }
     /// The button's words: which app opens, or just "the session" for a terminal.
     var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
 }
@@ -250,10 +250,13 @@ struct CardDetail: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(verdict(card).title, systemImage: verdict(card).symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
             if card.hasAction {
-                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled)
+                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 3).help(card.action)
                 ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
-                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled)
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled).lineLimit(fullPrompt ? nil : 1).help(option)
+                        .padding(.horizontal, 10).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                }
+                if !fullPrompt && (card.action.count > 90 || card.options.contains { $0.count > 36 }) {
+                    Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11))
                 }
             }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(tint.opacity(0.09)).cornerRadius(11)

@@ -388,7 +388,8 @@ class CodexClients(Base):
         self.assertTrue(chained)
 
     def test_a_hooked_desktop_turn_is_not_recorded_twice(self):
-        store.update_session("codex:d2", {"agent": "codex", "app": "chatgpt", "hooked": True, "status": "idle", "turn": 4})
+        store.update_session("codex:d2", {"agent": "codex", "app": "chatgpt", "hooked": True, "status": "idle", "turn": 4,
+                                          "status_since": time.time()})
         codex_rollout("d2", originator="Codex Desktop")
         self.turn("d2")
         self.assertEqual(store.get_session("codex:d2")["turn"], 4)

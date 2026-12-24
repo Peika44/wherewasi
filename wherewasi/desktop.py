@@ -66,7 +66,8 @@ def snapshot(show_all=False):
         cards.append(dict(id=sess['key'], title=semantics.task_title(sess), project=view['project'],
                           agent=view['agent'], status=state, time=view['ago'], progress=progress,
                           progressLabel='最近回复（节选）' if source == 'reply' else '已有进展',
-                          reply=semantics.readable_reply(semantics.latest_reply(sess.get('recent'))),
+                          reply='' if semantics.unanswered(sess, state) else
+                          semantics.readable_reply(semantics.latest_reply(sess.get('recent'))),
                           action=view['decide'], hasAction=view['has_action'], options=view['options'],
                           cwd=view['cwd'], source=view['source'], note=view['note'],
                           auxiliary=semantics.auxiliary_reason(sess),

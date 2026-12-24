@@ -249,6 +249,13 @@ def codex_hook_rollout(payload: dict):
     return (find_codex_rollout(sid) or "") if _UUID7.fullmatch(sid) else None
 
 
+def refile_codex(sid: str, app: str, rollout: str) -> None:
+    """Threads were saved as Claude sessions before wherewasi could tell them apart."""
+    if store.get_session(f"claude:{sid}"):
+        store.merge_session(f"claude:{sid}", f"codex:{sid}", {
+            "agent": "codex", "app": app, "rollout_path": rollout, "transcript_path": None})
+
+
 def handle_codex_hook(payload: dict, rollout: str):
     """A hook event from Codex: only the ChatGPT app's threads. A terminal's turns arrive through `notify`."""
     sid = payload.get("session_id") or "unknown"
@@ -256,6 +263,7 @@ def handle_codex_hook(payload: dict, rollout: str):
     event, now = payload.get("hook_event_name", ""), time.time()
     if not (codex_app(rollout) or (store.get_session(key) or {}).get("app")):
         return None
+    refile_codex(sid, "chatgpt", rollout)
     store.append_event({"agent": "codex", "event": event, "key": key})
     if event == "SessionEnd":
         if payload.get("reason") != "clear":
@@ -276,12 +284,11 @@ def handle_codex_hook(payload: dict, rollout: str):
         if out:
             return out
         prompt = trunc(strip_wrappers(payload.get("prompt") or ""), 300)
-        store.update_session(key, {**fields, "status": "working", "last_user": prompt, "card": {}},
+        store.update_session(key, {**fields, "status": "working", "last_user": prompt, "card": {}, "asked_at": now},
                              defaults={"goal": prompt}, incr_turn=True)
     else:
         sess = store.update_session(key, {**fields, "status": "idle"})
         spawn_worker(key, sess.get("turn", 0), do_notify=False)
-    store.merge_session(f"claude:{sid}", key)  # saved as a Claude session before wherewasi could tell them apart
     return None
 
 def find_codex_rollout(thread_id: str):
@@ -341,8 +348,10 @@ def handle_codex(payload: dict) -> None:
             store.delete_session(key)
         return
     app = codex_app(rollout) or current.get("app") or ""  # a rollout we can't read now doesn't make it a terminal
-    if app and current.get("hooked") and current.get("status") != "working":
-        return  # its hooks already reported this turn
+    if (app and current.get("hooked") and current.get("status") != "working"
+            and time.time() - (current.get("status_since") or 0) < 30):
+        return  # its Stop hook just reported this turn
+    refile_codex(tid, app, rollout)
     cwd = payload.get("cwd") or os.getcwd()
     inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
@@ -374,7 +383,6 @@ def handle_codex(payload: dict) -> None:
         "app": app,
     }
     sess = store.update_session(key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True)
-    store.merge_session(f"claude:{tid}", key)
     spawn_worker(key, sess["turn"], do_notify=not app)  # the ChatGPT app notifies on its own
 
 
@@ -403,12 +411,13 @@ def finished_codex_turn(sess: dict, delay: float):
     first_user, recent = "", []
     for wait in (delay, 1, 2):
         time.sleep(wait)
-        first_user, found = read_codex_rollout(sess["rollout_path"])
+        first_user, found, answered_at = read_codex_rollout(sess["rollout_path"])
         recent = found or sess.get("recent") or []
         said = next((m["text"] for m in reversed(recent) if m["role"] == "user"), "")
-        if recent and recent[-1]["role"] == "assistant" and (not asked or trunc(said, 300) == asked):
+        if (recent and recent[-1]["role"] == "assistant" and (not asked or trunc(said, 300) == asked)
+                and answered_at >= (sess.get("asked_at") or 0)):  # the same question may have been asked before
             return first_user, recent
-    if asked and trunc(said, 300) != asked:
+    if asked and not (recent and recent[-1]["role"] == "user" and trunc(said, 300) == asked):
         recent = recent + [{"role": "user", "text": asked}]
     return first_user, recent
 
@@ -421,6 +430,10 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     recent = sess.get("recent") or []
     goal = sess.get("goal") or ""
     defaults = {}
+    if sess.get("agent") == "codex" and not sess.get("app") and codex_app(sess.get("rollout_path")):
+        # unreadable when the turn came in, readable now
+        sess = store.update_session(key, {"app": "chatgpt"}, if_turn=turn) or sess
+        do_notify = False
     if sess.get("agent") == "claude" and sess.get("transcript_path"):
         time.sleep(delay)  # let Claude Code flush the last message to the transcript
         first_user, recent = read_claude_transcript(sess["transcript_path"])
@@ -441,7 +454,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         return
     if do_notify:
         notify.for_session(sess)
-    if sess.get("app") == "chatgpt" or (sess.get("rollout_path") and not codex_meta(sess["rollout_path"])):
+    if sess.get("app") == "chatgpt" or (sess.get("rollout_path") and not codex_meta(sess["rollout_path"]).get("originator")):
         return  # personal chats, and threads that may be one, stay on this machine: no model card
 
     try:

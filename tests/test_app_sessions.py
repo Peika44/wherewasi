@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ SID = "b8ce7006-f7c9-46ee-bc0e-00078ac295a9"
 
 def message(role, value, **extra):
     kind = "output_text" if role == "assistant" else "input_text"
-    return {"type": "response_item", "payload": {"type": "message", "role": role,
+    return {"timestamp": datetime.now(timezone.utc).isoformat(), "type": "response_item", "payload": {"type": "message", "role": role,
                                                  "content": [{"type": kind, "text": value}], **extra}}
 
 
@@ -46,9 +47,10 @@ class AppSessions(unittest.TestCase):
                                     "transcript_path": path, **extra})
 
     def chat(self):
+        path = self.rollout()
+        self.hook("UserPromptSubmit", path=path, prompt="改完剩下的")
         path = self.rollout(message("user", "<environment_context>x</environment_context>"), message("user", "改完剩下的"),
                             message("assistant", "先看看", phase="commentary"), message("assistant", "已经改好了。", phase="final_answer"))
-        self.hook("UserPromptSubmit", path=path, prompt="改完剩下的")
         self.hook("Stop", path=path)
         return path
 
@@ -92,6 +94,52 @@ class AppSessions(unittest.TestCase):
         self.assertEqual(list(store.load_sessions()), ["codex:" + TID])
         self.assertEqual(store.get_session("codex:" + TID)["note"], "问 Leo")
 
+    def test_misfiled_row_moves_on_any_event_even_past_retention(self):
+        path = self.rollout()
+        for event in ("SessionStart", "SessionEnd"):
+            with store.locked():
+                store._save_sessions({})
+                (store.home() / "sessions.json").write_text(json.dumps({"claude:" + TID: {
+                    "key": "claude:" + TID, "agent": "claude", "note": "问 Leo", "status": "idle", "updated": 1}}))
+            self.hook(event, path=path, reason="other")
+            s = store.load_sessions()
+            self.assertEqual(list(s), ["codex:" + TID])
+            self.assertEqual((s["codex:" + TID]["note"], s["codex:" + TID]["app"]), ("问 Leo", "chatgpt"))
+
+    def notify_turn(self, prompt, reply):
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p",
+                            "input-messages": [prompt], "last-assistant-message": reply})
+
+    def test_notify_fills_in_a_turn_the_hooks_missed(self):
+        path = self.chat()
+        self.notify_turn("改完剩下的", "已经改好了。")
+        self.assertEqual(store.get_session("codex:" + TID)["turn"], 1)  # the same turn
+        store.update_session("codex:" + TID, {"status_since": 1})
+        with open(path, "a") as f:
+            for m in (message("user", "下一轮"), message("assistant", "第二个回复")):
+                f.write(json.dumps(m) + "\n")
+        self.notify_turn("下一轮", "第二个回复")
+        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "第二个回复")
+        self.for_session.assert_not_called()
+
+    def test_origin_found_late_still_counts(self):
+        path = self.rollout()
+        good = Path(path).read_text()
+        Path(path).write_text("{broken")
+        with patch.object(hooks, "spawn_worker"):
+            self.notify_turn("hi", "ok")
+        Path(path).write_text(good)
+        hooks.work("codex:" + TID, 1, True)
+        self.assertEqual(store.get_session("codex:" + TID)["app"], "chatgpt")
+        self.for_session.assert_not_called()
+        self.summarize.assert_not_called()
+
+    def test_same_question_before_its_answer_is_written(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="改完剩下的")
+        self.hook("Stop", path=path)  # only the first answer is in the rollout
+        self.assertEqual(desktop.snapshot()["cards"][0]["messages"][-1], {"role": "user", "text": "改完剩下的"})
+
     def test_conflicting_notes_are_both_kept(self):
         store.update_session("claude:" + TID, {"agent": "claude", "note": "旧", "note_at": 5})
         store.update_session("codex:" + TID, {"agent": "codex", "note": "新", "note_at": 9})
@@ -133,6 +181,7 @@ class AppSessions(unittest.TestCase):
         event("turn_aborted", "2099-01-01T00:00:00.000Z")
         card = desktop.snapshot()["cards"][0]
         self.assertEqual((card["status"], card["messages"][-1]), ("idle", {"role": "user", "text": "再来"}))
+        self.assertEqual((card["reply"], card["progress"]), ("", "这一轮没有回复，可能中途停了"))
         event("task_started", "2099-01-01T00:01:00.000Z")
         self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
 

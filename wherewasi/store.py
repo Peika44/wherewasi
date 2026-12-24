@@ -98,18 +98,21 @@ def delete_session(key) -> None:
             _save_sessions(sessions)
 
 
-def merge_session(old_key, new_key) -> None:
-    """Drop a row saved under the wrong key, moving its note to the right one (joined if both have one)."""
+def merge_session(old_key, new_key, fields) -> None:
+    """A row saved under the wrong key: move it to the right one, corrected with fields. If that row exists too,
+    it wins, and the notes of both are kept. Call it before any other write: a save drops rows past retention."""
     with locked():
         sessions = load_sessions()
-        old, new = sessions.get(old_key), sessions.get(new_key)
-        if old is None or new is None:
+        old = sessions.pop(old_key, None)
+        if old is None:
             return
-        notes = [n for n in (new.get("note"), old.get("note")) if n]
-        if old.get("note"):
-            new["note"] = "\n".join(dict.fromkeys(notes))
+        new = sessions.get(new_key)
+        if new is None:
+            new = sessions[new_key] = {**old, **fields, "key": new_key}
+        elif old.get("note"):
+            new["note"] = "\n".join(dict.fromkeys(n for n in (new.get("note"), old["note"]) if n))
             new["note_at"] = max(new.get("note_at") or 0, old.get("note_at") or 0)
-        del sessions[old_key]
+        new["updated"] = time.time()
         _save_sessions(sessions)
 
 

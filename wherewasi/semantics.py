@@ -105,9 +105,16 @@ def task_title(sess):
     return brief(title or ("未命名任务" if is_zh(sess) else "Untitled task"), 48)
 
 
+def unanswered(sess, state):
+    """The turn stopped without a reply: what's saved is the reply to an earlier one."""
+    return state == "idle" and sess.get("status") == "working"
+
+
 def progress(sess, state):
     if state == "working":
         return ("正在处理最近任务" if is_zh(sess) else "Working on the latest task"), "progress"
+    if unanswered(sess, state):
+        return ("这一轮没有回复，可能中途停了" if is_zh(sess) else "No reply this turn; it may have been cancelled"), "progress"
     card = current_card(sess)
     recap, _ = recap_parts(latest_reply(sess.get("recent")))
     if recap:
