@@ -229,8 +229,11 @@ def end_cleared(key: str, cwd: str, term: dict, now: float) -> None:
 def app_unloaded(key: str, now: float) -> None:
     """A desktop app stopped a conversation's process (idle, or the app quit). The conversation is still there
     to go back to; only a turn that was running is over."""
-    if (store.get_session(key) or {}).get("status") == "working":
-        store.update_session(key, {"status": "idle", "status_since": now})
+    sess = store.get_session(key) or {}
+    if sess.get("status") == "working":  # say the question went unanswered, not what was answered before it
+        recent = list(sess.get("recent") or []) + [{"role": "user", "text": sess.get("last_user") or ""}]
+        store.update_session(key, {"status": "idle", "status_since": now, "recent": recent, "card_turn": sess.get("turn", 0)},
+                             if_turn=sess.get("turn", 0))
 
 
 # ---------------------------------------------------------------- Codex
@@ -249,6 +252,13 @@ def codex_hook_rollout(payload: dict):
     return (find_codex_rollout(sid) or "") if _UUID7.fullmatch(sid) else None
 
 
+def refile_codex(sid: str, app: str, rollout: str) -> None:
+    """Threads were saved as Claude sessions before wherewasi could tell them apart."""
+    if store.get_session(f"claude:{sid}"):
+        store.merge_session(f"claude:{sid}", f"codex:{sid}", {
+            "agent": "codex", "app": app, "hooked": bool(app), "rollout_path": rollout, "transcript_path": None})
+
+
 def handle_codex_hook(payload: dict, rollout: str):
     """A hook event from Codex: only the ChatGPT app's threads. A terminal's turns arrive through `notify`."""
     sid = payload.get("session_id") or "unknown"
@@ -256,12 +266,15 @@ def handle_codex_hook(payload: dict, rollout: str):
     event, now = payload.get("hook_event_name", ""), time.time()
     if not (codex_app(rollout) or (store.get_session(key) or {}).get("app")):
         return None
+    refile_codex(sid, "chatgpt", rollout)
     store.append_event({"agent": "codex", "event": event, "key": key})
     if event == "SessionEnd":
+        if not store.get_session(key):
+            return None
         if payload.get("reason") != "clear":
             app_unloaded(key, now)
-        elif store.get_session(key):
-            store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now}, incr_turn=True)
+        else:
+            store.update_session(key, {"status": "ended", "status_since": now, "ended_at": now, "hooked": True}, incr_turn=True)
         return None
     if event not in ("UserPromptSubmit", "Stop"):
         return None
@@ -276,13 +289,15 @@ def handle_codex_hook(payload: dict, rollout: str):
         if out:
             return out
         prompt = trunc(strip_wrappers(payload.get("prompt") or ""), 300)
-        store.update_session(key, {**fields, "status": "working", "last_user": prompt, "card": {}},
+        store.update_session(key, {**fields, "status": "working", "last_user": prompt, "card": {}, "asked_at": now,
+                                   "prompt_missed": False},
                              defaults={"goal": prompt}, incr_turn=True)
     else:
-        sess = store.update_session(key, {**fields, "status": "idle"})
+        missed = (store.get_session(key) or {}).get("status") != "working"  # a second Stop, or no prompt event
+        sess = store.update_session(key, {**fields, "status": "idle", "prompt_missed": missed})
         spawn_worker(key, sess.get("turn", 0), do_notify=False)
-    store.merge_session(f"claude:{sid}", key)  # saved as a Claude session before wherewasi could tell them apart
     return None
+
 
 def find_codex_rollout(thread_id: str):
     if not thread_id:
@@ -337,12 +352,17 @@ def handle_codex(payload: dict) -> None:
     if not (rollout and os.path.isfile(rollout)):  # moved or deleted since: look again
         rollout = find_codex_rollout(tid)
     if ignored_codex_thread(rollout):
+        if current or (store.get_session(f"claude:{tid}") or {}).get("note"):  # a note outlives its rollout
+            refile_codex(tid, current.get("app") or "", rollout or "")
+            current = store.get_session(key) or {}
         if current and not (current.get("app") or current.get("note")):
             store.delete_session(key)
         return
     app = codex_app(rollout) or current.get("app") or ""  # a rollout we can't read now doesn't make it a terminal
-    if app and current.get("hooked") and current.get("status") != "working":
-        return  # its hooks already reported this turn
+    refile_codex(tid, app, rollout)
+    current = store.get_session(key) or {}
+    if app and current.get("hooked"):
+        return  # one source per thread: notify can come late, and would undo what the hooks said since
     cwd = payload.get("cwd") or os.getcwd()
     inputs = [strip_wrappers(m) for m in (payload.get("input-messages") or []) if isinstance(m, str)]
     inputs = [m for m in inputs if m]
@@ -373,8 +393,14 @@ def handle_codex(payload: dict) -> None:
         "rollout_path": rollout,
         "app": app,
     }
-    sess = store.update_session(key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True)
-    store.merge_session(f"claude:{tid}", key)
+    turn_id = str(payload.get("turn-id") or "")  # UUIDv7: later turns sort later
+    if _UUID7.fullmatch(turn_id):
+        fields["turn_id"] = turn_id
+    sess = store.update_session(
+        key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True,
+        unless=lambda s: (app and s.get("hooked")) or (fields.get("turn_id") or "~") < (s.get("turn_id") or ""))
+    if sess is None:
+        return
     spawn_worker(key, sess["turn"], do_notify=not app)  # the ChatGPT app notifies on its own
 
 
@@ -403,12 +429,13 @@ def finished_codex_turn(sess: dict, delay: float):
     first_user, recent = "", []
     for wait in (delay, 1, 2):
         time.sleep(wait)
-        first_user, found = read_codex_rollout(sess["rollout_path"])
+        first_user, found, answered_at = read_codex_rollout(sess["rollout_path"])
         recent = found or sess.get("recent") or []
         said = next((m["text"] for m in reversed(recent) if m["role"] == "user"), "")
-        if recent and recent[-1]["role"] == "assistant" and (not asked or trunc(said, 300) == asked):
+        if (recent and recent[-1]["role"] == "assistant" and (not asked or sess.get("prompt_missed") or trunc(said, 300) == asked)
+                and answered_at >= (sess.get("asked_at") or 0)):  # the same question may have been asked before
             return first_user, recent
-    if asked and trunc(said, 300) != asked:
+    if asked and not (recent and recent[-1]["role"] == "user" and trunc(said, 300) == asked):
         recent = recent + [{"role": "user", "text": asked}]
     return first_user, recent
 
@@ -421,15 +448,29 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
     recent = sess.get("recent") or []
     goal = sess.get("goal") or ""
     defaults = {}
+    # Read the origin once: the same answer decides what this thread is and whether a model may see it.
+    meta = codex_meta(sess["rollout_path"]) if sess.get("rollout_path") else {}
+    if not sess.get("hooked") and _is_subagent(meta):  # the same, for a helper's thread
+        if sess.get("note"):  # yours: keep it, out of the inbox
+            store.update_session(key, {"status": "ended"}, if_turn=turn)
+        else:
+            store.delete_session(key)
+        return
+    if not sess.get("app") and _is_desktop(meta):  # unreadable when the turn came in, readable now
+        sess = store.update_session(key, {"app": "chatgpt"}, if_turn=turn) or {**sess, "app": "chatgpt"}
+        do_notify = False
     if sess.get("agent") == "claude" and sess.get("transcript_path"):
         time.sleep(delay)  # let Claude Code flush the last message to the transcript
         first_user, recent = read_claude_transcript(sess["transcript_path"])
         goal = goal or trunc(first_user, 300)
         defaults["goal"] = trunc(first_user, 300)
-    elif sess.get("app") == "chatgpt" and sess.get("rollout_path"):
+    elif sess.get("hooked") and sess.get("rollout_path"):  # notify brings the reply with it; hooks don't
         first_user, recent = finished_codex_turn(sess, delay)
         goal = goal or trunc(first_user, 300)
         defaults["goal"] = trunc(first_user, 300)
+        if sess.get("prompt_missed"):
+            asked = next((m["text"] for m in reversed(recent) if m["role"] == "user"), "")
+            store.update_session(key, {"last_user": trunc(asked, 300)}, if_turn=turn)
 
     card = heuristic_card(goal, recent)
     status = _status_after(key, "needs_you" if card["decide"] else "idle")
@@ -441,7 +482,7 @@ def work(key: str, turn: int, do_notify: bool, delay: float = 0.8) -> None:
         return
     if do_notify:
         notify.for_session(sess)
-    if sess.get("app") == "chatgpt" or (sess.get("rollout_path") and not codex_meta(sess["rollout_path"])):
+    if sess.get("app") == "chatgpt" or (sess.get("rollout_path") and not meta.get("originator")):
         return  # personal chats, and threads that may be one, stay on this machine: no model card
 
     try:

@@ -130,15 +130,17 @@ def read_claude_transcript(path: str, keep: int = 40):
 
 
 def read_codex_rollout(path: str, keep: int = 40):
-    """(first_user_text, recent_messages) from a Codex rollout, like read_claude_transcript.
+    """(first_user_text, recent_messages, time of the last answer) from a Codex rollout.
 
     Only what you typed and the final answers: a turn's running commentary is not its reply."""
-    first_user = ""
+    first_user, answered_at = "", 0.0
     recent = deque(maxlen=keep)
-    if not path or not os.path.exists(path):
-        return first_user, []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except (OSError, TypeError):
+        return first_user, [], answered_at
+    with f:
+        for line in _lines(f):
             if '"message"' not in line:  # most of a rollout is tool output: don't parse it
                 continue
             try:
@@ -161,29 +163,48 @@ def read_codex_rollout(path: str, keep: int = 40):
                 text = "\n".join(texts).strip()
                 if text:
                     recent.append({"role": "assistant", "text": text})
-    return first_user, cap_recent(list(recent))
+                    answered_at = _timestamp(entry)
+    return first_user, cap_recent(list(recent)), answered_at
+
+
+def _lines(f):
+    """The file's lines, as far as it can be read."""
+    try:
+        yield from f
+    except OSError:
+        return
+
+
+def _timestamp(entry: dict) -> float:
+    try:
+        return datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return 0.0
 
 
 def codex_turn_ended(path: str, since: float) -> bool:
     """Did the thread's latest turn finish or get cancelled after `since`? Codex runs no hook for a cancelled turn."""
+    window = 256 * 1024
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 64 * 1024))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            size = os.fstat(f.fileno()).st_size
+            while True:  # the turn's start is in the log too, so this stops within the latest turn
+                f.seek(max(0, size - window))
+                for line in reversed(f.read(window).decode("utf-8", "replace").splitlines()):
+                    if '"event_msg"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        kind = (entry.get("payload") or {}).get("type")
+                    except (ValueError, AttributeError):
+                        continue
+                    if kind in ("task_started", "turn_aborted", "task_complete"):
+                        return kind != "task_started" and _timestamp(entry) > since
+                if window >= size:
+                    return False
+                window *= 4
     except OSError:
         return False
-    for line in reversed(lines):
-        if '"event_msg"' not in line:
-            continue
-        try:
-            entry = json.loads(line)
-            kind = (entry.get("payload") or {}).get("type")
-            if kind in ("task_started", "turn_aborted", "task_complete"):
-                at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
-                return kind != "task_started" and at > since
-        except (ValueError, KeyError, AttributeError, TypeError):
-            continue
-    return False
 
 
 def cap_recent(recent, limit: int = MAX_RECENT_CHARS):

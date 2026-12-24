@@ -13,7 +13,7 @@ struct SessionCard: Codable, Identifiable {
     var agentLabel: String? = nil
     var messages: [Message]? = nil
     var origin: String { agentLabel ?? agent }
-    var unanswered: Bool { messages?.last?.role == "user" }
+    var unanswered: Bool { (messages ?? []).isEmpty ? (reply ?? "").isEmpty : messages?.last?.role == "user" }
     /// The button's words: which app opens, or just "the session" for a terminal.
     var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
 }
@@ -215,7 +215,7 @@ struct CardDetail: View {
             scroller
             Divider()
             footer.padding(.horizontal, 26).padding(.vertical, 14)
-        }.frame(width: 640, height: 680).background(paper).foregroundColor(ink)
+        }.frame(width: 640, height: 720).background(paper).foregroundColor(ink)
     }
     @ViewBuilder var scroller: some View {
         // Rendering to a file can't draw a scroll view's contents.
@@ -247,13 +247,16 @@ struct CardDetail: View {
         }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
     }
     var status: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Label(verdict(card).title, systemImage: verdict(card).symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
             if card.hasAction {
-                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled)
+                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 2).help(card.action)
                 ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
-                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled)
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled).lineLimit(fullPrompt ? nil : 1).help(option)
+                        .padding(.horizontal, 10).padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                }
+                if !fullPrompt && (card.action.count > 60 || card.options.contains { $0.count > 36 }) {
+                    Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11))
                 }
             }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(tint.opacity(0.09)).cornerRadius(11)
@@ -279,12 +282,13 @@ struct CardDetail: View {
     /// short: keep a long prompt of yours from pushing the reply off the first screen.
     func bubble(_ message: Message, short: Bool = false) -> some View {
         let mine = message.role == "user"
-        let long = message.text.count > 220 || message.text.filter { $0 == "\n" }.count > 5
+        let lines = card.hasAction ? 2 : 5  // the ask above already takes room
+        let long = message.text.count > lines * 40 || message.text.filter { $0 == "\n" }.count >= lines
         return VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
             Text(mine ? "你" : card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
             VStack(alignment: .leading, spacing: 8) {
                 Text(mine ? AttributedString(message.text) : markdown(message.text)).font(.system(size: 13)).foregroundColor(ink).lineSpacing(4).textSelection(.enabled)
-                    .lineLimit(mine && long && short ? 5 : nil)
+                    .lineLimit(mine && long && short ? lines : nil)
                 if mine && long && short { Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11)) }
                 if message.text.contains("\n…\n") { Text("中间省略了一段，完整内容在原会话里。").font(.system(size: 11)).foregroundColor(muted) }
             }.padding(13).background(mine ? statusTint("working").opacity(0.13) : Color.white).cornerRadius(11)
@@ -309,6 +313,7 @@ struct CardDetail: View {
 
 struct InboxView: View {
     @ObservedObject var model: InboxModel
+    @ObservedObject var notebook: Notebook
     let groups = ["needs_you", "idle", "working", "ended"]
     var body: some View {
         HStack(spacing: 0) {
@@ -320,12 +325,24 @@ struct InboxView: View {
                     nav("needs_you", "需要你处理", "hand.raised")
                     nav("idle", "有新进展", "text.bubble")
                     nav("working", "进行中", "circle.dotted")
+                    Divider().padding(.vertical, 6)
+                    nav("notebook", "备忘录", "note.text")
                 }
                 Spacer()
                 Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() })).toggleStyle(.checkbox).font(.system(size: 11))
                 Text(model.demo ? "演示数据 · 不执行真实跳转" : "仅在本机读取 · 不上传会话") .font(.system(size: 10)).foregroundColor(muted)
                 if model.hidden > 0 { Text("已隐藏 \(model.hidden) 条辅助记录").font(.system(size: 11)).foregroundColor(muted) }
             }.padding(24).frame(width: 225).background(Color(red: 0.91, green: 0.93, blue: 0.90))
+            if model.filter == "notebook" {
+                NotebookView(book: notebook, demo: model.demo)
+            } else {
+                inbox
+            }
+        }.foregroundColor(ink).preferredColorScheme(.light)
+            .sheet(item: $model.selected) { CardDetail(card: $0, model: model) }
+    }
+    private var inbox: some View {
+        Group {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 7) {
@@ -358,12 +375,11 @@ struct InboxView: View {
                     }.padding(1).padding(.bottom, 20)
                 }
             }.padding(28).background(paper)
-        }.foregroundColor(ink).preferredColorScheme(.light)
-            .sheet(item: $model.selected) { CardDetail(card: $0, model: model) }
+        }
     }
     func nav(_ status: String, _ title: String, _ symbol: String) -> some View {
         Button { model.filter = status } label: {
-            HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text("\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
+            HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text(status == "notebook" ? "" : "\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
                 .font(.system(size: 12, weight: model.filter == status ? .semibold : .regular))
                 .padding(11).background(model.filter == status ? Color.white.opacity(0.85) : Color.clear).cornerRadius(8)
                 .contentShape(RoundedRectangle(cornerRadius: 8))  // the whole row is clickable, not just its text
@@ -375,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var item: NSStatusItem!
     let model = InboxModel()
+    lazy var notebook = Notebook(demo: model.demo)
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         let appMenu = NSMenuItem(); menu.addItem(appMenu)
@@ -385,12 +402,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (title, action, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
             editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
+        editMenu.insertItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z", at: 0)
+        let redo = editMenu.insertItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z", at: 1)
+        redo.keyEquivalentModifierMask = [.command, .shift]
         editItem.submenu = editMenu; menu.addItem(editItem)
         NSApp.mainMenu = menu
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1130, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         if CommandLine.arguments.contains("--compact") { window.setContentSize(NSSize(width: 850, height: 680)) }
         window.title = "wherewasi"; window.minSize = NSSize(width: 850, height: 600)
-        window.contentView = NSHostingView(rootView: InboxView(model: model))
+        if model.demo && CommandLine.arguments.contains("--notebook") { model.filter = "notebook" }
+        window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook))
         window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "◧ 0"
@@ -407,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let card = self.model.cards.first(where: { $0.id == id }) else { return }
                     self.window.minSize = .zero
                     self.window.contentView = NSHostingView(rootView: CardDetail(card: card, model: self.model).preferredColorScheme(.light))
-                    self.window.setContentSize(NSSize(width: 640, height: 680))
+                    self.window.setContentSize(NSSize(width: 640, height: 720))
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
