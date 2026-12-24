@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct Memo: Identifiable, Codable, Equatable {
@@ -11,18 +12,21 @@ struct Memo: Identifiable, Codable, Equatable {
         return trimmed.isEmpty ? "未命名备忘录" : trimmed
     }
 
-    static var templates: [Memo] {
-        [
-            Memo(title: "股票学习 · TP / SL", body: "想弄懂的问题\n\n止盈（TP）\n\n止损（SL）\n\n例子与复盘\n"),
-            Memo(title: "项目进度", body: "项目名称\n\n上次做到哪了\n\n下次先做什么\n\n相关链接\n"),
-            Memo(title: "Meta 眼镜", body: "想试的功能\n\n待确认的问题\n\n体验记录\n")
-        ]
-    }
+    static let templates: [Memo] = [
+        Memo(title: "股票学习 · TP / SL", body: "想弄懂的问题\n\n止盈（TP）\n\n止损（SL）\n\n例子与复盘\n"),
+        Memo(title: "项目进度", body: "项目名称\n\n上次做到哪了\n\n下次先做什么\n\n相关链接\n"),
+        Memo(title: "Meta 眼镜", body: "想试的功能\n\n待确认的问题\n\n体验记录\n")
+    ]
 }
 
 final class Notebook: ObservableObject {
     @Published private(set) var notes: [Memo] = []
-    @Published var selection: UUID?
+    @Published var selection: UUID? {
+        willSet { if newValue != selection { flush() } }
+    }
+    @Published private(set) var dirty = false
+    private var pendingSave: Timer?
+    private var firstEdit: Date?
     @Published var query = ""
     @Published var problem = ""
     @Published private(set) var loaded = false
@@ -32,7 +36,7 @@ final class Notebook: ObservableObject {
     init(demo: Bool, home: URL? = nil) {
         let env = ProcessInfo.processInfo.environment["WWI_HOME"]
         let root = home ?? env.map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".wherewasi")
+            ?? Foundation.FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".wherewasi")
         file = demo ? nil : root.appendingPathComponent("notebook/notes.json")
         if demo {
             notes = Memo.templates
@@ -66,11 +70,35 @@ final class Notebook: ObservableObject {
         }
     }
 
+    // Bound the unsaved interval even during continuous typing. Structural edits save immediately.
+    private func scheduleSave() {
+        guard file != nil else { return }
+        if !dirty { dirty = true }
+        let start = firstEdit ?? Date()
+        firstEdit = start
+        if -start.timeIntervalSinceNow >= 2 {
+            save()
+            return
+        }
+        pendingSave?.invalidate()
+        pendingSave = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+            self?.flush()
+        }
+    }
+
+    func flush() {
+        if dirty { save() }
+    }
+
     func save() {
+        pendingSave?.invalidate()
+        pendingSave = nil
+        firstEdit = nil
         guard let file, loaded else { return }
+        dirty = true
         do {
             let directory = file.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+            try Foundation.FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             let lock = open(directory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
             guard lock >= 0 else { throw CocoaError(.fileWriteNoPermission) }
@@ -83,6 +111,7 @@ final class Notebook: ObservableObject {
             let data = try JSONEncoder().encode(notes)
             try data.write(to: file, options: .atomic)
             saved = data
+            dirty = false
             problem = ""
         } catch {
             problem = "未保存，请重试。\(error.localizedDescription)"
@@ -92,8 +121,8 @@ final class Notebook: ObservableObject {
     func add(_ memo: Memo) {
         guard loaded else { return }
         query = ""
-        notes.insert(memo, at: 0)
         selection = memo.id
+        notes.insert(memo, at: 0)
         save()
     }
 
@@ -103,13 +132,14 @@ final class Notebook: ObservableObject {
         change(&memo)
         guard memo != notes[index] else { return }
         memo.updated = Date()
+        let pinnedChanged = memo.pinned != notes[index].pinned
         notes[index] = memo
-        save()
+        if pinnedChanged { save() } else { scheduleSave() }
     }
 
     func remove(_ id: UUID) {
         notes.removeAll { $0.id == id }
-        selection = visible.first?.id
         save()
+        selection = visible.first?.id
     }
 }

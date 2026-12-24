@@ -1,6 +1,6 @@
 import Foundation
 
-// swiftc macos/Notebook.swift tests/NotebookTests.swift -o build/test-notebook && build/test-notebook
+// swiftc macos/Notebook.swift macos/Sessions.swift tests/NotebookTests.swift -o build/test-notebook && build/test-notebook
 @main
 struct NotebookTests {
     static func main() throws {
@@ -22,12 +22,26 @@ struct NotebookTests {
         book.query = "tp / sl"
         precondition(book.visible.count == 1)
 
+        // Typing a burst leaves the file unchanged until idle. Switching notes flushes immediately.
+        let before = try Data(contentsOf: file)
+        let second = book.selection!
+        for i in 1...40 { book.edit(second) { $0.body = "输入第 \(i) 个字符" } }
+        let during = try Data(contentsOf: file)
+        precondition(book.dirty && before == during)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let after = try Data(contentsOf: file)
+        precondition(!book.dirty && after != before)
+        book.edit(second) { $0.body = "这行要立即保存" }
+        book.selection = first.id
+        precondition(!book.dirty)
+
         let reopened = Notebook(demo: false, home: root)
         reopened.load()
         precondition(reopened.notes == book.notes)
         reopened.remove(first.id)
         book.edit(first.id) { $0.title = "过期修改" }
-        precondition(!book.problem.isEmpty)
+        book.flush()
+        precondition(book.dirty && !book.problem.isEmpty)
         let latest = Notebook(demo: false, home: root)
         latest.load()
         precondition(latest.notes.count == 1 && latest.notes.first?.title == "项目")
@@ -39,6 +53,20 @@ struct NotebookTests {
         damaged.add(Memo())
         let preserved = try Data(contentsOf: file)
         precondition(!damaged.loaded && !damaged.problem.isEmpty && preserved == invalid)
-        print("Notebook tests passed")
+        struct Demo: Decodable { let cards: [SessionCard] }
+        let data = try Data(contentsOf: URL(fileURLWithPath: "macos/demo.json"))
+        let cards = try JSONDecoder().decode(Demo.self, from: data).cards
+        let action = cards.first { $0.hasAction }!
+        precondition(action.matches(status: "all", project: action.project, query: "信任开发者"))
+        precondition(!action.matches(status: "idle", project: nil, query: ""))
+        precondition(!action.matches(status: "all", project: "other", query: ""))
+        precondition(action.memo.body.contains(action.action) && action.memo.body.contains(action.latestReply))
+        precondition(!action.memo.body.contains(action.cwd))
+        var inProgress = cards.first { $0.status == "working" }!
+        inProgress.reply = "不该保存的旧回复"
+        precondition(inProgress.latestReply.isEmpty)
+        precondition(!inProgress.memo.body.contains("旧回复"))
+        precondition(inProgress.memo.body.contains(inProgress.messages!.last!.text))
+        print("Notebook and session tests passed")
     }
 }

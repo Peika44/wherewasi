@@ -1,22 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct Message: Codable { let role, text: String }
-struct SessionCard: Codable, Identifiable {
-    let id, title, project, agent, status, time, progress, progressLabel, action: String
-    let hasAction: Bool
-    let options: [String]
-    let cwd, source, note, auxiliary: String
-    let canReturn: Bool
-    let returnReason: String
-    var reply: String? = nil
-    var agentLabel: String? = nil
-    var messages: [Message]? = nil
-    var origin: String { agentLabel ?? agent }
-    var unanswered: Bool { (messages ?? []).isEmpty ? (reply ?? "").isEmpty : messages?.last?.role == "user" }
-    /// The button's words: which app opens, or just "the session" for a terminal.
-    var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
-}
 struct Snapshot: Codable { let cards: [SessionCard]; let hidden: Int }
 struct JumpResult: Codable { let ok: Bool; let message: String }
 struct BridgeConfig: Codable { let python, source: String }
@@ -27,9 +11,11 @@ final class InboxModel: ObservableObject {
     @Published var showAll = false
     @Published var query = ""
     @Published var filter = "all"
+    @Published var project: String?
     @Published var error = ""
     @Published var message = ""
     @Published var loading = false
+    private var refreshing = false
     @Published var loadedOnce = false
     @Published var jumping: String? = nil
     @Published var selected: SessionCard? = nil
@@ -37,12 +23,15 @@ final class InboxModel: ObservableObject {
     var timer: Timer?
     let demo = CommandLine.arguments.contains("--demo")
     var filtered: [SessionCard] {
-        cards.filter { (filter == "all" || $0.status == filter) &&
-            (query.isEmpty || "\($0.title) \($0.project) \($0.agent) \($0.origin)".localizedCaseInsensitiveContains(query)) }
+        cards.filter { $0.matches(status: filter, project: project, query: query) }
+    }
+    func clearSearch() {
+        query = ""
+        project = nil
     }
     func start() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh(silent: true) }
     }
     func bridge(_ args: [String]) throws -> Data {
         let url = Bundle.main.url(forResource: "bridge", withExtension: "json")!
@@ -68,21 +57,37 @@ final class InboxModel: ObservableObject {
         }
         return data
     }
-    func refresh() {
-        guard !loading else { return }
-        loading = true
+    func refresh(silent: Bool = false) {
+        guard !refreshing else { return }
+        refreshing = true
+        if !silent { loading = true }
         let all = showAll
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let data = self.demo ? try Data(contentsOf: Bundle.main.url(forResource: "demo", withExtension: "json")!) : try self.bridge(["snapshot"] + (all ? ["--all"] : []))
                 let result = try JSONDecoder().decode(Snapshot.self, from: data)
                 DispatchQueue.main.async {
-                    self.cards = result.cards; self.hidden = result.hidden; self.error = ""; self.loading = false; self.loadedOnce = true
-                    if let selected = self.selected { self.selected = result.cards.first { $0.id == selected.id } }
-                    self.onCount?(result.cards.filter { $0.hasAction }.count)
+                    self.refreshing = false
+                    if self.loading { self.loading = false }
+                    guard all == self.showAll else { self.refresh(); return }
+                    if self.cards != result.cards {
+                        self.cards = result.cards
+                        if let current = self.selected {
+                            let fresh = result.cards.first { $0.id == current.id }
+                            if fresh != current { self.selected = fresh }
+                        }
+                        self.onCount?(result.cards.filter { $0.hasAction }.count)
+                    }
+                    if self.hidden != result.hidden { self.hidden = result.hidden }
+                    if !self.error.isEmpty { self.error = "" }
+                    if !self.loadedOnce { self.loadedOnce = true }
                 }
             } catch {
-                DispatchQueue.main.async { self.error = error.localizedDescription; self.loading = false }
+                DispatchQueue.main.async {
+                    self.refreshing = false
+                    self.error = error.localizedDescription
+                    self.loading = false
+                }
             }
         }
     }
@@ -103,12 +108,14 @@ final class InboxModel: ObservableObject {
 
 let ink = Color(red: 0.15, green: 0.19, blue: 0.18)
 let paper = Color(red: 0.96, green: 0.96, blue: 0.94)
-let muted = Color(red: 0.43, green: 0.47, blue: 0.45)
+let muted = Color(red: 0.34, green: 0.40, blue: 0.38)
+let forest = Color(red: 0.14, green: 0.36, blue: 0.29)
+let sage = Color(red: 0.89, green: 0.93, blue: 0.88)
 func statusTint(_ status: String) -> Color {
     switch status {
-    case "needs_you": return Color(red: 0.77, green: 0.31, blue: 0.17)
+    case "needs_you": return Color(red: 0.69, green: 0.27, blue: 0.12)
     case "working": return Color(red: 0.22, green: 0.43, blue: 0.34)
-    default: return Color(red: 0.38, green: 0.46, blue: 0.52)
+    default: return Color(red: 0.27, green: 0.40, blue: 0.54)
     }
 }
 func label(_ status: String) -> String {
@@ -124,9 +131,9 @@ func label(_ status: String) -> String {
 func verdict(_ card: SessionCard) -> (title: String, symbol: String) {
     if card.hasAction { return ("需要你处理", "hand.raised.fill") }
     switch card.status {
-    case "working": return ("正在处理，不用管它", "circle.dotted")
+    case "working": return ("正在处理", "circle.dotted")
     case "ended": return ("会话已结束", "checkmark.circle")
-    default: return card.unanswered ? ("这一轮没有回复，可能中途停了", "pause.circle") : ("它回复了，没发现需要你做的事", "checkmark.circle")
+    default: return card.unanswered ? ("本轮暂无回复", "pause.circle") : ("已回复 · 暂无待办", "checkmark.circle")
     }
 }
 
@@ -202,9 +209,12 @@ struct SessionTile: View {
 struct CardDetail: View {
     let card: SessionCard
     @ObservedObject var model: InboxModel
+    let book: Notebook
     @State private var technical = false
     @State private var earlier = false
     @State private var fullPrompt = false
+    @State private var fullAction = false
+    @State private var copied = false
     /// Where the latest exchange starts: your last message.
     private var split: Int { card.messages?.lastIndex { $0.role == "user" } ?? 0 }
     private var tint: Color { statusTint(card.status) }
@@ -215,11 +225,17 @@ struct CardDetail: View {
             scroller
             Divider()
             footer.padding(.horizontal, 26).padding(.vertical, 14)
-        }.frame(width: 640, height: 720).background(paper).foregroundColor(ink)
+        }.frame(width: 640, height: min(720, (NSApp.mainWindow?.screen?.visibleFrame.height ?? 820) - 84))
+            .background(paper).foregroundColor(ink).tint(forest)
+            .onChange(of: card.latestReply) { _ in copied = false }
     }
     @ViewBuilder var scroller: some View {
         // Rendering to a file can't draw a scroll view's contents.
-        if model.demo { content.frame(maxHeight: .infinity, alignment: .top).clipped() } else { ScrollView { content } }
+        if model.demo && CommandLine.arguments.contains("--render-demo") {
+            content.fixedSize(horizontal: false, vertical: true).frame(maxHeight: .infinity, alignment: .top).clipped()
+        } else {
+            ScrollView { content }
+        }
     }
     var header: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -237,6 +253,7 @@ struct CardDetail: View {
         VStack(alignment: .leading, spacing: 20) {
             status
             conversation
+            history
             if !card.note.isEmpty { field("你的笔记", card.note) }
             DisclosureGroup("技术详情", isExpanded: $technical) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -246,56 +263,109 @@ struct CardDetail: View {
             }.font(.system(size: 12)).foregroundColor(muted)
         }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
     }
+    // Measure at the sheet's actual text widths. Character counts are misleading
+    // for mixed Chinese, English and explicit line breaks.
+    func isLong(_ text: String, width: CGFloat, size: CGFloat) -> Bool {
+        let font = NSFont.systemFont(ofSize: size, weight: .medium)
+        let bounds = (text as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        return bounds.height > 2 * ceil(font.ascender - font.descender + font.leading)
+    }
+
     var status: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(verdict(card).title, systemImage: verdict(card).symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
-            if card.hasAction {
-                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 2).help(card.action)
-                ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
-                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled).lineLimit(fullPrompt ? nil : 1).help(option)
-                        .padding(.horizontal, 10).padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
-                }
-                if !fullPrompt && (card.action.count > 60 || card.options.contains { $0.count > 36 }) {
-                    Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(verdict(card).title, systemImage: verdict(card).symbol)
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
+                Spacer()
+                if card.hasAction && (!card.options.isEmpty || isLong(card.action, width: 550, size: 15)) {
+                    let expand = card.options.isEmpty ? "展开待办" : "查看 \(card.options.count) 个选项"
+                    Button(fullAction ? "收起" : expand) { fullAction.toggle() }
+                        .buttonStyle(.link).font(.callout)
                 }
             }
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(tint.opacity(0.09)).cornerRadius(11)
+            if card.hasAction {
+                Text(card.action).font(.system(size: 15, weight: .medium)).lineSpacing(3)
+                    .textSelection(.enabled).lineLimit(fullAction ? nil : 2).help(card.action)
+                if fullAction {
+                    ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
+                        Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled)
+                            .padding(9).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                    }
+                }
+            }
+        }.padding(14).background(tint.opacity(0.09)).cornerRadius(11)
     }
+
     @ViewBuilder var conversation: some View {
         let all = card.messages ?? []
-        if all.isEmpty {
-            field(card.progressLabel, (card.reply ?? "").isEmpty ? card.progress : card.reply!)
-        } else {
-            if split > 0 {
-                DisclosureGroup("更早的对话（\(all[..<split].filter { $0.role == "user" }.count) 轮）", isExpanded: $earlier) {
-                    VStack(alignment: .leading, spacing: 14) { ForEach(0..<split, id: \.self) { bubble(all[$0]) } }.padding(.top, 12)
-                }.font(.system(size: 12)).foregroundColor(muted)
-            }
-            ForEach(split..<all.count, id: \.self) { bubble(all[$0], short: !fullPrompt) }
-            if card.status == "working", card.unanswered {
-                Label("正在写回复…", systemImage: "ellipsis").font(.system(size: 12)).foregroundColor(muted)
-            } else if card.unanswered {
-                Text("没有保存到这一轮的回复，打开原会话查看。").font(.system(size: 12)).foregroundColor(muted)
+        if let question = all.last(where: { $0.role == "user" }) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("你的提问").font(.callout.weight(.medium)).foregroundColor(muted)
+                    Spacer()
+                    if isLong(question.text, width: 580, size: 13) {
+                        Button(fullPrompt ? "收起" : "展开提问") { fullPrompt.toggle() }.buttonStyle(.link).font(.callout)
+                    }
+                }
+                Text(question.text).lineLimit(fullPrompt ? nil : 2).lineSpacing(3).textSelection(.enabled)
             }
         }
+        if !card.latestReply.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("最近回复").font(.system(size: 13, weight: .semibold)).foregroundColor(forest)
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        copied = NSPasteboard.general.setString(card.latestReply, forType: .string)
+                    } label: {
+                        Label(copied ? "已复制" : "复制回复", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }.buttonStyle(.borderless).font(.callout)
+                }
+                Text(markdown(card.latestReply)).font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+                if card.latestReply.contains("\n…\n") {
+                    Text("回复有省略，完整内容请在原会话查看。").font(.caption).foregroundColor(muted)
+                }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(12)
+        } else if all.isEmpty {
+            field(card.progressLabel, card.progress)
+        } else if card.status == "working" {
+            Label("正在写回复…", systemImage: "ellipsis").foregroundColor(muted)
+        } else {
+            Text("没有保存到这一轮的回复，打开原会话查看。").foregroundColor(muted)
+        }
     }
-    /// short: keep a long prompt of yours from pushing the reply off the first screen.
-    func bubble(_ message: Message, short: Bool = false) -> some View {
-        let mine = message.role == "user"
-        let lines = card.hasAction ? 2 : 5  // the ask above already takes room
-        let long = message.text.count > lines * 40 || message.text.filter { $0 == "\n" }.count >= lines
-        return VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
-            Text(mine ? "你" : card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
-            VStack(alignment: .leading, spacing: 8) {
-                Text(mine ? AttributedString(message.text) : markdown(message.text)).font(.system(size: 13)).foregroundColor(ink).lineSpacing(4).textSelection(.enabled)
-                    .lineLimit(mine && long && short ? lines : nil)
-                if mine && long && short { Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11)) }
-                if message.text.contains("\n…\n") { Text("中间省略了一段，完整内容在原会话里。").font(.system(size: 11)).foregroundColor(muted) }
-            }.padding(13).background(mine ? statusTint("working").opacity(0.13) : Color.white).cornerRadius(11)
-        }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading).padding(mine ? .leading : .trailing, mine ? 70 : 20)
+
+    @ViewBuilder var history: some View {
+        let all = card.messages ?? []
+        if split > 0 {
+            DisclosureGroup("更早的对话（\(all[..<split].filter { $0.role == "user" }.count) 轮）", isExpanded: $earlier) {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(0..<split, id: \.self) { index in
+                        let message = all[index]
+                        let mine = message.role == "user"
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(mine ? "你" : card.origin).font(.caption).foregroundColor(muted)
+                            Text(mine ? AttributedString(message.text) : markdown(message.text))
+                                .font(.body).foregroundColor(ink).lineSpacing(3).textSelection(.enabled)
+                        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(mine ? sage : Color.white).cornerRadius(9)
+                    }
+                }.padding(.top, 12)
+            }.font(.system(size: 12)).foregroundColor(muted)
+        }
     }
     var footer: some View {
         HStack(spacing: 12) {
+            Button {
+                book.add(card.memo)
+                model.selected = nil
+                model.filter = "notebook"
+            } label: {
+                Label("存到备忘录", systemImage: "note.text.badge.plus")
+            }.controlSize(.large).fixedSize().disabled(!book.loaded)
+                .help(book.loaded ? "将当前待办和最新回复保存为可编辑的笔记" : book.problem)
             if !model.message.isEmpty { Text(model.message).font(.system(size: 12)).foregroundColor(muted).lineLimit(2) }
             else if !card.canReturn { Label(card.returnReason, systemImage: "info.circle").font(.system(size: 12)).foregroundColor(muted).lineLimit(2) }
             Spacer()
@@ -311,88 +381,18 @@ struct CardDetail: View {
     }
 }
 
-struct InboxView: View {
-    @ObservedObject var model: InboxModel
-    @ObservedObject var notebook: Notebook
-    let groups = ["needs_you", "idle", "working", "ended"]
-    var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 26) {
-                HStack(spacing: 9) { Image(systemName: "square.stack.3d.up.fill").foregroundColor(statusTint("working")); Text("wherewasi").font(.system(size: 20, weight: .bold)) }.padding(.top, 10)
-                Text("回到任务，从这里开始。") .font(.system(size: 12)).foregroundColor(muted)
-                VStack(spacing: 7) {
-                    nav("all", "全部会话", "square.grid.2x2")
-                    nav("needs_you", "需要你处理", "hand.raised")
-                    nav("idle", "有新进展", "text.bubble")
-                    nav("working", "进行中", "circle.dotted")
-                    Divider().padding(.vertical, 6)
-                    nav("notebook", "备忘录", "note.text")
-                }
-                Spacer()
-                Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() })).toggleStyle(.checkbox).font(.system(size: 11))
-                Text(model.demo ? "演示数据 · 不执行真实跳转" : "仅在本机读取 · 不上传会话") .font(.system(size: 10)).foregroundColor(muted)
-                if model.hidden > 0 { Text("已隐藏 \(model.hidden) 条辅助记录").font(.system(size: 11)).foregroundColor(muted) }
-            }.padding(24).frame(width: 225).background(Color(red: 0.91, green: 0.93, blue: 0.90))
-            if model.filter == "notebook" {
-                NotebookView(book: notebook, demo: model.demo)
-            } else {
-                inbox
-            }
-        }.foregroundColor(ink).preferredColorScheme(.light)
-            .sheet(item: $model.selected) { CardDetail(card: $0, model: model) }
-    }
-    private var inbox: some View {
-        Group {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("你的会话收件箱").font(.system(size: 28, weight: .semibold))
-                        Text("\(model.cards.filter { $0.hasAction }.count) 个会话需要你 · 其余进展，随时回来查看") .font(.system(size: 12)).foregroundColor(muted)
-                    }
-                    Spacer()
-                    Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).help("刷新").disabled(model.loading)
-                }.padding(.bottom, 22)
-                HStack { Image(systemName: "magnifyingglass").foregroundColor(muted); TextField("搜索任务、项目或 agent", text: $model.query).textFieldStyle(.plain) }
-                    .padding(11).background(Color.white.opacity(0.8)).cornerRadius(9).padding(.bottom, 20)
-                if !model.error.isEmpty { Label(model.error + " 保留上次读取的内容。", systemImage: "exclamationmark.triangle").foregroundColor(statusTint("needs_you")).padding(.bottom, 12) }
-                if !model.message.isEmpty { HStack { Text(model.message).font(.callout); Spacer(); Button("关闭") { model.message = "" } }.padding(10).background(Color.white).cornerRadius(8).padding(.bottom, 12) }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 25) {
-                        if model.filtered.isEmpty {
-                            VStack(spacing: 12) { Image(systemName: "tray").font(.largeTitle); Text(!model.loadedOnce && model.loading ? "正在读取本地会话…" : model.filter == "needs_you" ? "目前没有会话需要你处理" : "没有匹配的会话").font(.title3); Text(model.cards.isEmpty ? "Claude Code、Codex，以及 Claude 和 ChatGPT 桌面 app 里在本机运行的对话，会自动出现在这里。" : "可以切换分类，或清空搜索查看其他会话。").font(.callout).foregroundColor(muted) }.frame(maxWidth: .infinity).padding(50)
-                        }
-                        ForEach(groups, id: \.self) { status in
-                            let cards = model.filtered.filter { $0.status == status }
-                            if !cards.isEmpty {
-                                VStack(alignment: .leading, spacing: 13) {
-                                    HStack(spacing: 8) { Circle().fill(statusTint(status)).frame(width: 7, height: 7); Text(label(status)).font(.system(size: 13, weight: .semibold)); Text("\(cards.count)").foregroundColor(muted).font(.system(size: 12)) }
-                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 305), spacing: 16)], alignment: .leading, spacing: 16) {
-                                        ForEach(cards) { card in SessionTile(card: card, model: model) }
-                                    }
-                                }
-                            }
-                        }
-                    }.padding(1).padding(.bottom, 20)
-                }
-            }.padding(28).background(paper)
-        }
-    }
-    func nav(_ status: String, _ title: String, _ symbol: String) -> some View {
-        Button { model.filter = status } label: {
-            HStack { Image(systemName: symbol).frame(width: 18); Text(title); Spacer(); Text(status == "notebook" ? "" : "\(model.cards.filter { status == "all" || $0.status == status }.count)").font(.system(size: 11, design: .monospaced)) }
-                .font(.system(size: 12, weight: model.filter == status ? .semibold : .regular))
-                .padding(11).background(model.filter == status ? Color.white.opacity(0.85) : Color.clear).cornerRadius(8)
-                .contentShape(RoundedRectangle(cornerRadius: 8))  // the whole row is clickable, not just its text
-        }.buttonStyle(.plain)
-    }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var item: NSStatusItem!
     let model = InboxModel()
     lazy var notebook = Notebook(demo: model.demo)
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Load the packaged artwork directly even if the Dock cached a placeholder
+        // for a previous local build at this same path.
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url), icon.isValid {
+            NSApp.applicationIconImage = icon
+        }
         let menu = NSMenu()
         let appMenu = NSMenuItem(); menu.addItem(appMenu)
         appMenu.submenu = NSMenu()
@@ -411,6 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--compact") { window.setContentSize(NSSize(width: 850, height: 680)) }
         window.title = "wherewasi"; window.minSize = NSSize(width: 850, height: 600)
         if model.demo && CommandLine.arguments.contains("--notebook") { model.filter = "notebook" }
+        notebook.load()
         window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook))
         window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -427,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                     guard let card = self.model.cards.first(where: { $0.id == id }) else { return }
                     self.window.minSize = .zero
-                    self.window.contentView = NSHostingView(rootView: CardDetail(card: card, model: self.model).preferredColorScheme(.light))
+                    self.window.contentView = NSHostingView(rootView: CardDetail(card: card, model: self.model, book: self.notebook).preferredColorScheme(.light))
                     self.window.setContentSize(NSSize(width: 640, height: 720))
                 }
             }
@@ -439,6 +440,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
             }
         }
+    }
+    func applicationDidResignActive(_ notification: Notification) { notebook.flush() }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        notebook.flush()
+        guard notebook.dirty else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "备忘录还有未保存的修改"
+        alert.informativeText = notebook.problem
+        alert.addButton(withTitle: "返回编辑")
+        alert.addButton(withTitle: "放弃修改并退出")
+        if alert.runModal() == .alertSecondButtonReturn { return .terminateNow }
+        showWindow()
+        model.selected = nil
+        model.filter = "notebook"
+        return .terminateCancel
     }
     @objc func showWindow() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
