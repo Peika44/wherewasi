@@ -35,12 +35,29 @@ extension SessionCard {
     var memo: Memo {
         var parts = ["\(project) · \(origin)"]
         if hasAction {
-            parts.append((["下一步", action] + options).joined(separator: "\n"))
+            parts.append((["下一步", "- [ ] " + action.split(whereSeparator: \.isNewline).joined(separator: " ")] + options).joined(separator: "\n"))
         }
         if !latestReply.isEmpty { parts.append(latestReply) }
         else if let last = messages?.last, last.role == "user" { parts.append(last.text) }
         else if !progress.isEmpty && progressLabel != "最近回复（节选）" { parts.append(progress) }
         if !note.isEmpty { parts.append(note) }
-        return Memo(title: title, body: parts.joined(separator: "\n\n"))
+        return Memo(title: title, body: parts.joined(separator: "\n\n"), sessionID: id)
+    }
+}
+
+extension Notebook {
+    // A second click for the same snapshot opens it. Never overwrite an edited copy.
+    func savedSnapshot(for card: SessionCard) -> Memo? {
+        let memo = card.memo
+        return notes.first { $0.sessionID == card.id && $0.title == memo.title && $0.body == memo.body }
+    }
+
+    func capture(_ card: SessionCard) {
+        if let existing = savedSnapshot(for: card) {
+            query = ""
+            selection = existing.id
+        } else {
+            add(card.memo)
+        }
     }
 }

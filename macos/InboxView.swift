@@ -25,11 +25,15 @@ struct SearchField: View {
 struct InboxView: View {
     @ObservedObject var model: InboxModel
     let notebook: Notebook
+    @State private var taskDraft = ""
+    @State private var destination: UUID?
     var body: some View {
         HStack(spacing: 0) {
             Sidebar(model: model, book: notebook)
             if model.filter == "notebook" {
-                NotebookView(book: notebook, demo: model.demo)
+                NotebookView(book: notebook, model: model, demo: model.demo)
+            } else if model.filter == "tasks" {
+                TasksView(book: notebook, model: model, draft: $taskDraft, destination: $destination)
             } else {
                 SessionsView(model: model)
             }
@@ -66,6 +70,7 @@ private struct Sidebar: View {
                     .disabled(!book.loaded).buttonStyle(.plain).keyboardShortcut("n").help("新建备忘录 (⌘N)")
                 }
             }
+            nav("tasks", "我的待办", "checklist")
             nav("notebook", "备忘录", "note.text")
             if !book.problem.isEmpty {
                 Label("请检查备忘录", systemImage: "exclamationmark.triangle").font(.caption).foregroundColor(statusTint("needs_you"))
@@ -92,7 +97,7 @@ private struct Sidebar: View {
                 }
             }
             Spacer(minLength: 6)
-            if model.filter != "notebook" {
+            if model.filter != "notebook" && model.filter != "tasks" {
                 Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() }))
                     .toggleStyle(.checkbox).font(.system(size: 11))
                 if model.hidden > 0 && !model.showAll {
@@ -111,7 +116,12 @@ private struct Sidebar: View {
 
     func nav(_ status: String, _ title: String, _ symbol: String) -> some View {
         let active = model.filter == status
-        let count = status == "notebook" ? book.notes.count : model.cards.filter { status == "all" || $0.status == status }.count
+        let count: Int
+        switch status {
+        case "notebook": count = book.notes.count
+        case "tasks": count = book.pendingCount
+        default: count = model.cards.filter { status == "all" || $0.status == status }.count
+        }
         return Button {
             model.filter = status
         } label: {

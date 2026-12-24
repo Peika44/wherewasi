@@ -359,11 +359,15 @@ struct CardDetail: View {
     var footer: some View {
         HStack(spacing: 12) {
             Button {
-                book.add(card.memo)
+                book.capture(card)
                 model.selected = nil
                 model.filter = "notebook"
             } label: {
-                Label("存到备忘录", systemImage: "note.text.badge.plus")
+                if book.savedSnapshot(for: card) != nil {
+                    Label("查看已存笔记", systemImage: "note.text")
+                } else {
+                    Label("存到备忘录", systemImage: "note.text.badge.plus")
+                }
             }.controlSize(.large).fixedSize().disabled(!book.loaded)
                 .help(book.loaded ? "将当前待办和最新回复保存为可编辑的笔记" : book.problem)
             if !model.message.isEmpty { Text(model.message).font(.system(size: 12)).foregroundColor(muted).lineLimit(2) }
@@ -411,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--compact") { window.setContentSize(NSSize(width: 850, height: 680)) }
         window.title = "wherewasi"; window.minSize = NSSize(width: 850, height: 600)
         if model.demo && CommandLine.arguments.contains("--notebook") { model.filter = "notebook" }
+        if model.demo && CommandLine.arguments.contains("--tasks") { model.filter = "tasks" }
         notebook.load()
         window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook))
         window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)

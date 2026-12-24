@@ -31,7 +31,8 @@ def main():
     subprocess.run(['swiftc', '-swift-version', '5', '-O', '-target', platform.machine() + '-apple-macosx13.0', '-module-cache-path', str(cache),
                     str(ROOT / 'macos' / 'main.swift'), str(ROOT / 'macos' / 'Notebook.swift'),
                     str(ROOT / 'macos' / 'NotebookView.swift'), str(ROOT / 'macos' / 'Sessions.swift'),
-                    str(ROOT / 'macos' / 'InboxView.swift'), '-o', str(executable),
+                    str(ROOT / 'macos' / 'InboxView.swift'), str(ROOT / 'macos' / 'TasksView.swift'),
+                    '-o', str(executable),
                     '-framework', 'AppKit', '-framework', 'SwiftUI'], check=True)
     (resources / 'bridge.json').write_text(json.dumps({'python': sys.executable, 'source': str(ROOT)}))
     (resources / 'demo.json').write_bytes((ROOT / 'macos' / 'demo.json').read_bytes())
@@ -39,7 +40,7 @@ def main():
     with (app / 'Contents' / 'Info.plist').open('wb') as f:
         plistlib.dump({'CFBundleIdentifier': 'dev.wherewasi.inbox', 'CFBundleName': 'Wherewasi',
                       'CFBundleDisplayName': 'Wherewasi', 'CFBundleExecutable': 'Wherewasi',
-                      'CFBundlePackageType': 'APPL', 'CFBundleIconFile': 'AppIcon.icns', 'CFBundleVersion': '2',
+                      'CFBundlePackageType': 'APPL', 'CFBundleIconFile': 'AppIcon.icns', 'CFBundleVersion': '3',
                       'CFBundleShortVersionString': '0.1.0', 'LSMinimumSystemVersion': '13.0',
                       'NSHighResolutionCapable': True,
                       'NSAppleEventsUsageDescription': 'Only when you click Return to session, wherewasi selects the recorded terminal tab.'}, f)

@@ -2,7 +2,9 @@ import SwiftUI
 
 struct NotebookView: View {
     @ObservedObject var book: Notebook
+    @ObservedObject var model: InboxModel
     let demo: Bool
+    @State private var checklist = false
     @State private var deleting: Memo?
     @FocusState private var focus: Field?
     enum Field { case title, body }
@@ -135,6 +137,12 @@ struct NotebookView: View {
                 Label(demo ? "演示模式" : !book.problem.isEmpty ? "未保存" : book.dirty ? "正在保存…" : "已保存",
                       systemImage: demo ? "play.circle" : !book.problem.isEmpty ? "exclamationmark.triangle" : book.dirty ? "clock" : "checkmark.circle")
                 Spacer()
+                let pending = book.tasks(in: memo.id).filter { !$0.done }.count
+                Button { checklist.toggle() } label: {
+                    Label(pending > 0 ? "清单 \(pending)" : "清单", systemImage: "checklist")
+                }.help("添加或完成待办").popover(isPresented: $checklist) {
+                    MemoChecklist(book: book, noteID: memo.id)
+                }
                 Button { book.edit(memo.id) { $0.pinned.toggle() } } label: {
                     Label(memo.pinned ? "已置顶" : "置顶", systemImage: memo.pinned ? "pin.fill" : "pin")
                         .foregroundColor(memo.pinned ? forest : muted)
@@ -154,6 +162,7 @@ struct NotebookView: View {
                     .focused($focus, equals: .body).accessibilityLabel("备忘录正文")
             }.font(.system(size: 15)).lineSpacing(5)
             HStack {
+                LinkedSessionButton(memo: memo, model: model)
                 Text(memo.updated, format: .dateTime.year().month().day().hour().minute())
                 Spacer()
                 Text("\(memo.body.count) 字")
