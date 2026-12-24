@@ -470,7 +470,7 @@ time.sleep(10)
             with remote.task_lock(self.project, supervisor=True):
                 remote.dispatch()
                 self.assertEqual(self.row(tid)['state'], 'queued')  # a worker is looking after it
-            clock = time.monotonic()
+            clock = 1000  # whole seconds: a float would round the grace period
             with patch.object(remote.time, 'monotonic', side_effect=lambda: clock):
                 remote.dispatch()
                 clock += remote.ORPHAN_GRACE - 1
