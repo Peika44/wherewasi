@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import cli, remote, semantics, store
+from . import cli, semantics, store
 from .text import cap_recent, heuristic_card, trunc
 
 
@@ -39,20 +39,110 @@ def unavailable(sess, state):
     return ''
 
 
+def _executable(sess, env):
+    agent = sess['agent']
+    if agent == 'codex':
+        # Prefer the managed runtime only for threads written by that release.
+        # Never execute a path supplied by a transcript.
+        managed = Path(env.get('CODEX_HOME') or Path.home() / '.codex') / 'packages/app-server-daemon/current'
+        try:
+            with open(sess['rollout_path'], 'rb') as log:
+                meta = json.loads(log.readline(1024 * 1024))
+            info = meta.get('payload') if isinstance(meta, dict) else None
+            version = info.get('cli_version') if isinstance(info, dict) else None
+            binary = managed / 'bin/codex'
+            if (version and info.get('id') == sess['session_id'] and
+                    managed.resolve().name.startswith(str(version) + '-') and
+                    binary.is_file() and os.access(binary, os.X_OK)):
+                return str(binary.resolve())
+        except (KeyError, OSError, ValueError):
+            pass
+    return shutil.which(agent, path=env['PATH'])
+
+
+def _problem(detail, code, stage):
+    # Diagnostics may include the prompt, command output, or credentials. Surface
+    # only known categories and the exit code, never raw subprocess logs.
+    detail = detail.lower()
+    reasons = (
+        (('already in use', 'already active', 'already running', 'thread is busy', 'locked by'), '原会话正在使用，请等本轮完成'),
+        (('not logged in', 'unauthorized', '401 ', 'login required', 'authentication failed', 'invalid api key'), '登录已失效，请在原客户端重新登录'),
+        (('rate limit', 'usage limit', 'quota', '429 '), '使用额度或请求频率已达上限'),
+        (('not inside a trusted', 'untrusted', 'not a git repository'), '原目录未受信任或不是 Git 仓库'),
+        (('no conversation found', 'no rollout found', 'session not found', 'thread not found', 'no saved session'), 'CLI 找不到原会话，请核对登录账号和项目'),
+        (('permission denied', 'operation not permitted', 'access denied'), '本机权限不足，请检查项目和 CLI 的访问权限'),
+        (('unexpected argument', 'unrecognized option', 'unknown option', 'unknown variant'), 'CLI 版本与会话或启动参数不兼容'),
+        (('failed to load config', 'error loading config', 'invalid configuration'), 'CLI 配置无法加载'),
+        (('connection', 'network', 'timed out', 'disconnected', 'dns error'), '连接中断，请检查网络'),
+    )
+    cause = next((message for patterns, message in reasons if any(p in detail for p in patterns)), '')
+    if not cause:
+        cause = '未收到完整回复' if not code else 'CLI 异常退出'
+    return ValueError(f'{stage} · {cause}（退出码 {code}）。请先核对原会话。')
+
+
+def _read_result(agent, sid, output, diagnostics, code):
+    output.seek(0)
+    confirmed = started = completed = failed = False
+    reply = detail = ''
+    for line in output:
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(event, dict) or event.get('parent_tool_use_id'):
+            continue
+        kind = event.get('type')
+        if agent == 'claude':
+            if kind != 'result':
+                continue
+            found = event.get('session_id')
+            failed = bool(event.get('is_error'))
+            reply = event.get('result') or ''
+            if failed:
+                detail = str(reply)
+        else:
+            found = event.get('thread_id') if kind == 'thread.started' else None
+            if kind == 'turn.started':
+                started = True
+            elif kind == 'item.completed':
+                item = event.get('item')
+                if isinstance(item, dict) and item.get('type') == 'agent_message' and item.get('phase') != 'commentary':
+                    reply = item.get('text')
+            elif kind == 'error':
+                # Recoverable disconnects can be followed by a successful completion.
+                detail = str(event.get('message') or 'connection')
+            elif kind == 'turn.failed':
+                detail = str(event.get('error') or detail)
+                failed = True
+            elif kind == 'turn.completed':
+                completed = True
+        if found:
+            if found != sid:
+                raise ValueError('返回的会话 ID 不一致，请在原窗口核对。')
+            confirmed = True
+    if (not code and confirmed and not failed and isinstance(reply, str) and reply.strip()
+            and (agent == 'claude' or completed)):
+        return reply
+    diagnostics.seek(max(0, diagnostics.tell() - 8192))
+    stage = '本轮已启动' if started else '已连接会话' if confirmed else '未确认连接到原会话'
+    raise _problem(detail + ' ' + diagnostics.read().decode('utf-8', 'replace'), code, stage)
+
+
 def run_agent(sess, prompt, lock, timeout=1800):
     env = dict(os.environ, WWI_INTERNAL='1')
     env['PATH'] = os.pathsep.join([str(Path.home() / '.local/bin'), '/opt/homebrew/bin',
                                   '/usr/local/bin', '/usr/bin', '/bin', env.get('PATH', '')])
     agent, sid = sess['agent'], sess['session_id']
-    exe = shutil.which(agent, path=env['PATH'])
+    exe = _executable(sess, env)
     if not exe:
         raise ValueError(f'找不到本机 {agent} 命令。')
     # Keep the CLI's own permissions. Never type into a terminal that could be back at a shell.
     args = ([exe, 'exec', 'resume', sid, '--json', '-'] if agent == 'codex' else
             [exe, '-p', '--resume', sid, '--output-format', 'json'])
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         with subprocess.Popen(args, cwd=sess['cwd'], env=env, stdin=subprocess.PIPE,
-                              stdout=output, stderr=subprocess.DEVNULL, start_new_session=True,
+                              stdout=output, stderr=diagnostics, start_new_session=True,
                               pass_fds=(lock.fileno(),)) as process:
             try:
                 process.communicate(prompt.encode(), timeout=timeout)
@@ -62,25 +152,7 @@ def run_agent(sess, prompt, lock, timeout=1800):
                 except ProcessLookupError:
                     pass
                 raise ValueError('等待超过 30 分钟，已停止等待。请核对原会话，不要重复发送。')
-        output.seek(0)
-        confirmed = False
-        reply = error = ''
-        for line in output:
-            try:
-                event = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if not isinstance(event, dict) or event.get('parent_tool_use_id'):
-                continue
-            found, text, failure = remote.parse_event(agent, event)
-            if found and found != sid:
-                raise ValueError('返回的会话 ID 不一致，请在原窗口核对。')
-            confirmed = confirmed or found == sid
-            reply = text or reply
-            error = failure or error
-        if process.returncode or not confirmed or error or not reply.strip():
-            raise ValueError('未能确认本轮回复。请检查原会话、CLI 登录和权限，不要直接重发。')
-        return reply
+        return _read_result(agent, sid, output, diagnostics, process.returncode)
 
 
 def send(key, turn, prompt):

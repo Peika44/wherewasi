@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ if '-p' in args:
 else:
     print(json.dumps(dict(type='thread.started',thread_id=sid)))
     print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=prompt))))
+    print(json.dumps(dict(type='turn.completed')))
 ''')
         self.exe.chmod(0o700)
         exe = patch.object(local_reply.shutil, 'which', return_value=str(self.exe))
@@ -93,3 +95,43 @@ else:
             local_reply.fcntl.flock(lock, local_reply.fcntl.LOCK_EX)
             with self.assertRaisesRegex(ValueError, '正在处理'):
                 local_reply.send(key, 1, 'test')
+
+    def read_codex(self, events, stderr=b'', code=0):
+        output = io.BytesIO(b'\n'.join(json.dumps(x).encode() for x in events))
+        diagnostics = io.BytesIO()
+        diagnostics.write(stderr)
+        return local_reply._read_result('codex', self.sid, output, diagnostics, code)
+
+    def test_reconnected_turn_must_have_a_final_answer_and_completion(self):
+        events = [{'type': 'thread.started', 'thread_id': self.sid}, {'type': 'turn.started'},
+                  {'type': 'error', 'message': 'connection interrupted'},
+                  {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'progress', 'phase': 'commentary'}}]
+        with self.assertRaisesRegex(ValueError, '本轮已启动'):
+            self.read_codex(events + [{'type': 'turn.completed'}])
+        events.append({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done', 'phase': 'final_answer'}})
+        with self.assertRaises(ValueError):
+            self.read_codex(events)
+        self.assertEqual(self.read_codex(events + [{'type': 'turn.completed'}]), 'done')
+        with self.assertRaisesRegex(ValueError, '额度'):
+            self.read_codex(events + [{'type': 'turn.failed', 'error': {'message': 'rate limit'}}], code=1)
+
+    def test_startup_diagnostics_never_echo_private_text(self):
+        with self.assertRaisesRegex(ValueError, '权限不足') as exc:
+            self.read_codex([], b'permission denied: private-user-prompt', 7)
+        self.assertNotIn('private-user-prompt', str(exc.exception))
+        self.assertIn('退出码 7', str(exc.exception))
+
+    def test_match_managed_cli_to_thread_release(self):
+        key = self.session('codex')
+        home = self.root / 'codex'
+        current = home / 'packages/app-server-daemon/current'
+        release = current.parent / '0.180.0-test'
+        (release / 'bin').mkdir(parents=True)
+        (release / 'bin/codex').symlink_to(self.exe)
+        current.symlink_to(release)
+        env = {'CODEX_HOME': str(home), 'PATH': ''}
+        self.log.write_text(json.dumps({'payload': {'id': self.sid, 'cli_version': '0.180.0'}}))
+        with patch.object(local_reply.shutil, 'which', return_value='fallback'):
+            self.assertEqual(local_reply._executable(store.get_session(key), env), str(self.exe.resolve()))
+            self.log.write_text(json.dumps({'payload': {'id': self.sid, 'cli_version': '0.170.0'}}))
+            self.assertEqual(local_reply._executable(store.get_session(key), env), 'fallback')
