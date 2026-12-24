@@ -59,17 +59,20 @@ def _save_sessions(sessions: dict) -> None:
     os.replace(tmp, p)
 
 
-def update_session(key, fields=None, defaults=None, incr_turn=False, if_turn=None):
+def update_session(key, fields=None, defaults=None, incr_turn=False, if_turn=None, unless=None):
     """Merge fields into a session and return the new session dict.
 
     defaults are only set when the session lacks them.
     if_turn: only write when the session is still on that turn; returns None otherwise
     (a newer prompt or turn has made this update stale).
+    unless: called with the stored session; a true answer leaves it alone and returns None.
     """
     with locked():
         sessions = load_sessions()
         sess = sessions.get(key)
         if if_turn is not None and (sess is None or sess.get("turn", 0) != if_turn or sess.get("status") == "ended"):
+            return None
+        if unless is not None and sess is not None and unless(sess):
             return None
         if sess is None:
             sess = {"key": key, "created": time.time(), "turn": 0}

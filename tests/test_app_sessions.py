@@ -106,8 +106,8 @@ class AppSessions(unittest.TestCase):
             self.assertEqual(list(s), ["codex:" + TID])
             self.assertEqual((s["codex:" + TID]["note"], s["codex:" + TID]["app"]), ("问 Leo", "chatgpt"))
 
-    def notify_turn(self, prompt, reply):
-        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p",
+    def notify_turn(self, prompt, reply, turn_id=None):
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p", "turn-id": turn_id,
                             "input-messages": [prompt], "last-assistant-message": reply})
 
     def test_notify_never_touches_a_hooked_thread(self):
@@ -135,6 +135,45 @@ class AppSessions(unittest.TestCase):
         self.notify_turn("改完剩下的", "已经改好了。")
         self.assertEqual(list(store.load_sessions()), ["codex:" + TID])
         self.assertEqual(store.get_session("codex:" + TID)["note"], "旧")
+
+    def test_notify_out_of_order_keeps_the_newer_turn(self):
+        self.rollout()
+        self.notify_turn("继续", "B", "01a2a703-5322-78b2-916c-19ff22335b1e")
+        self.notify_turn("继续", "A", "01a2a6eb-131c-70b0-8c1b-9577904aeacd")
+        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "B")
+
+    def test_clear_during_notify_wins(self):
+        path = self.rollout()
+        self.notify_turn("继续", "A")
+        with patch.object(hooks, "git_branch", side_effect=lambda cwd: self.hook("SessionEnd", path=path, reason="clear")):
+            self.notify_turn("继续", "B")
+        self.assertEqual(store.get_session("codex:" + TID)["status"], "ended")
+
+    def test_app_unload_does_not_hand_a_notify_thread_to_the_rollout(self):
+        path = self.rollout(message("user", "继续"), message("assistant", "A"))
+        with patch.object(hooks, "spawn_worker"):
+            self.notify_turn("继续", "B")
+        self.hook("SessionEnd", path=path, reason="other")
+        hooks.work("codex:" + TID, 1, False)
+        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "B")
+
+    def test_second_stop_does_not_accept_an_old_reply(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="改完剩下的")
+        self.hook("Stop", path=path)
+        self.hook("Stop", path=path)
+        self.assertEqual(desktop.snapshot()["cards"][0]["reply"], "")
+
+    def test_notes_survive_a_missing_rollout_and_a_late_subagent(self):
+        path = self.chat()
+        store.update_session("claude:" + TID, {"agent": "claude", "note": "旧"})
+        os.remove(path)
+        self.notify_turn("x", "y")
+        self.assertEqual({k: v.get("note") for k, v in store.load_sessions().items()}, {"codex:" + TID: "旧"})
+        self.rollout(source={"subagent": "review"})
+        store.update_session("codex:" + TID, {"hooked": False})
+        hooks.work("codex:" + TID, store.get_session("codex:" + TID)["turn"], False)
+        self.assertEqual((store.get_session("codex:" + TID)["note"], desktop.snapshot()["cards"]), ("旧", []))
 
     def test_stop_without_its_prompt_event_shows_the_new_turn(self):
         path = self.chat()
