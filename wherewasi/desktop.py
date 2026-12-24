@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-from . import cli, focus, semantics, store
+from . import cli, focus, semantics, store, local_reply
 from .text import strip_wrappers, trunc
 
 
@@ -63,7 +63,7 @@ def snapshot(show_all=False):
         view = cli.card_view(state, sess)
         can_return, return_reason = return_target(sess)
         progress, source = semantics.progress(sess, state)
-        cards.append(dict(id=sess['key'], title=semantics.task_title(sess), project=view['project'],
+        cards.append(dict(replyBlock=local_reply.unavailable(sess, state), id=sess['key'], turn=sess.get('turn', 0), title=semantics.task_title(sess), project=view['project'],
                           agent=view['agent'], status=state, time=view['ago'], progress=progress,
                           progressLabel='最近回复（节选）' if source == 'reply' else '已有进展',
                           reply='' if semantics.unanswered(sess, state) else
@@ -80,6 +80,12 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ['snapshot']:
         result = snapshot('--all' in args)
+    elif args == ['reply']:
+        try:
+            request = json.load(sys.stdin)
+            result = local_reply.send(request['id'], request['turn'], request['prompt'])
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            result = dict(ok=False, message=str(error) if isinstance(error, ValueError) else '发送失败，请检查原会话。')
     elif len(args) == 2 and args[0] == 'focus':
         sess = store.get_session(args[1])
         allowed, reason = return_target(sess) if sess else (False, '会话不存在')

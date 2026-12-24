@@ -73,7 +73,7 @@ The ideas for a project appear on its card, so you see them when you switch back
 ```
 $ wwi ideas
   #  PROJECT         AGO  IDEA
-  2  oura             3h  周总结里加咖啡因时间线，看和下午犯困的关系
+  2  garden-log       3h  周总结里加浇水时间线，看和长势的关系
   1  stock_tracking  20m  回测结果也导出一份 csv，方便对比参数
                           while: 把止盈改成按 R 倍数计算
 
@@ -91,7 +91,7 @@ there: it brings the agent's tab or pane to the front.
 
 ```
 $ wwi go 1
-→ oura · codex: tmux pane %3 → iTerm2 tab
+→ garden-log · codex: tmux pane %3 → iTerm2 tab
 ```
 
 - **tmux**: if the pane still exists, wherewasi goes there first. Inside the same tmux server, it switches
@@ -120,7 +120,7 @@ wwi install          # adds hooks to ~/.claude/settings.json and ~/.codex/config
                      # and registers wwi:// links (~/Applications/wherewasi.app on macOS)
 ```
 
-Step-by-step setup in Chinese, including the task panel, autostart and phone access: [docs/SETUP_CN.md](docs/SETUP_CN.md).
+Step-by-step setup, including the task panel, autostart and phone access: [docs/SETUP.md](docs/SETUP.md) ([中文](docs/SETUP_CN.md)).
 
 Restart any agents that are already running so they load the hooks. To remove the hooks, run `wwi uninstall`.
 If you installed an earlier version, run `wwi install` again: it adds the SessionStart and SessionEnd hooks that
@@ -135,7 +135,7 @@ If Codex already has a `notify` command, wherewasi keeps it and runs it after it
 | `wwi` / `wwi ls` | Inbox. Agents waiting on you come first. |
 | `wwi show [N\|project]` | The full card for one session. |
 | `wwi go N` | Jump to the agent's terminal tab or pane. In `wwi ls`, clicking a project name does the same. |
-| `wwi new ~/code/oura [claude\|codex]` | Start an agent in a new window of the `agents` tmux session. |
+| `wwi new ~/code/garden-log [claude\|codex]` | Start an agent in a new window of the `agents` tmux session. |
 | `wwi note "run tests first when I'm back"` | Leave yourself a note on the session in the current folder. |
 | `wwi idea "…"` / `++ …` in Claude Code | Catch a thought. It's filed under the current project. |
 | `wwi ideas [done N…]` | List open ideas, or mark some done. |
@@ -199,7 +199,7 @@ You can run every agent on a Mac that stays on, and check on them from your phon
 4. **Start agents with `wwi new`.** Each one gets its own window in a tmux session called `agents`, so it
    keeps running when you disconnect, and `wwi go` can find it:
    ```
-   wwi new ~/code/oura           # Claude Code
+   wwi new ~/code/garden-log           # Claude Code
    wwi new ~/code/web codex
    ```
 5. **Phone.** Install the ntfy app and run `wwi phone setup` on the Mac. Subscribe to the topic it prints, or
@@ -223,7 +223,7 @@ Set these in `~/.wherewasi/config.json` or as environment variables:
 | `notify_backends` | | `["desktop"]` | Where notifications go: `desktop`, `ntfy`. `wwi phone setup` adds `ntfy`. |
 | `ntfy_server` / `ntfy_topic` / `ntfy_token` | | `https://ntfy.sh` / – / – | The ntfy server, topic and optional access token (for a server of your own). |
 | `lang` | `WWI_LANG` | `auto` | The language of wherewasi's own words (statuses, the panel, notifications): `en`, `zh`, or `auto`, which follows your locale (`LC_ALL`, `LC_MESSAGES`, then `LANG`). Cards are always written in the language you use with the agent. |
-| `ntfy_detail` | | `minimal` | `minimal` pushes only "oura · codex needs you". `full` also sends the question and options. ntfy.sh is a public server, so the question text is sent only if you choose `full`. |
+| `ntfy_detail` | | `minimal` | `minimal` pushes only "garden-log · codex needs you". `full` also sends the question and options. ntfy.sh is a public server, so the question text is sent only if you choose `full`. |
 | `idea_prefix` | | `++` | The prompt prefix that turns a Claude Code message into a saved idea. |
 | `links` | `WWI_LINKS` | `auto` | Clickable project names in `wwi ls`. `auto` turns them on once `wwi install` has registered the handler. Options: `auto`, `on`, `off`. |
 
@@ -281,14 +281,26 @@ agent；在其他地方用 `wwi idea "想法"`。每条想法会按项目归类�
 `wwi phone setup` 会把通知推到手机上的 ntfy app，默认只说“哪个项目在等你”，不带问题原文。具体步骤见上面的
 “Run it on an always-on Mac”一节。
 
-### Private task panel (local validation preview)
+### Task panel (optional)
 
-A browser card workspace can create tasks in locally registered projects, show recaps and saved replies,
-continue managed tasks, and stop them. Existing terminal sessions stay read-only. It listens only on
-loopback and requires a token; private-network deployment is a separate step.
+A browser and phone workspace for your agents: start a task in a project you registered on this machine,
+read its recap and the saved reply, continue the conversation, stop it, and see each agent's last known
+usage. Agents run on this machine (Claude Code in `auto` permission mode, Codex in the `workspace-write`
+sandbox). Existing terminal sessions stay read-only.
 
-Try it without model calls: `python3 tools/preview_remote.py`, then open `http://127.0.0.1:8766`.
-Use the temporary demo key `local-preview-only`. See [setup, scope and validation](docs/REMOTE_PANEL.md).
+**Security**: the panel lets whoever has its key run an agent that edits files and runs commands here. It
+listens on `127.0.0.1` only and needs the key; reach it from your phone over a private network such as
+Tailscale Serve, never the open internet.
+
+Try it without any model calls: `python3 tools/preview_remote.py`, then open `http://127.0.0.1:8766` with
+the demo key `local-preview-only`. To set it up for real: [docs/SETUP.md](docs/SETUP.md)
+([中文](docs/SETUP_CN.md)). Design and boundaries: [docs/REMOTE_PANEL.md](docs/REMOTE_PANEL.md).
+
+## Support
+
+macOS and Linux (Windows through WSL). Python 3.9+. Agents: Claude Code and Codex. The task panel's text is in
+Chinese for now; the inbox follows your locale. This is an early release by one person: please open an issue
+if something breaks.
 
 ## License
 
