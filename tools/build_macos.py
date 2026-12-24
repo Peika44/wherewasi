@@ -32,8 +32,9 @@ def main():
                     str(ROOT / 'macos' / 'main.swift'), str(ROOT / 'macos' / 'Notebook.swift'),
                     str(ROOT / 'macos' / 'NotebookView.swift'), str(ROOT / 'macos' / 'Sessions.swift'),
                     str(ROOT / 'macos' / 'InboxView.swift'), str(ROOT / 'macos' / 'TasksView.swift'),
+                    str(ROOT / 'macos' / 'RemotePanel.swift'),
                     '-o', str(executable),
-                    '-framework', 'AppKit', '-framework', 'SwiftUI'], check=True)
+                    '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'WebKit'], check=True)
     (resources / 'bridge.json').write_text(json.dumps({'python': sys.executable, 'source': str(ROOT)}))
     (resources / 'demo.json').write_bytes((ROOT / 'macos' / 'demo.json').read_bytes())
     (resources / 'AppIcon.icns').write_bytes((ROOT / 'macos' / 'AppIcon.icns').read_bytes())

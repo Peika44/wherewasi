@@ -25,12 +25,15 @@ struct SearchField: View {
 struct InboxView: View {
     @ObservedObject var model: InboxModel
     let notebook: Notebook
+    @StateObject private var panel = RemotePanel()
     @State private var taskDraft = ""
     @State private var destination: UUID?
     var body: some View {
         HStack(spacing: 0) {
-            Sidebar(model: model, book: notebook)
-            if model.filter == "notebook" {
+            Sidebar(model: model, book: notebook, hasPanel: panel.url != nil && !model.demo)
+            if model.filter == "remote" {
+                RemotePanelView(panel: panel)
+            } else if model.filter == "notebook" {
                 NotebookView(book: notebook, model: model, demo: model.demo)
             } else if model.filter == "tasks" {
                 TasksView(book: notebook, model: model, draft: $taskDraft, destination: $destination)
@@ -47,6 +50,7 @@ struct InboxView: View {
 private struct Sidebar: View {
     @ObservedObject var model: InboxModel
     @ObservedObject var book: Notebook
+    let hasPanel: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 9) {
@@ -59,12 +63,10 @@ private struct Sidebar: View {
             nav("working", "进行中", "circle.dotted")
             nav("unread", "未读回复", "envelope")
             nav("idle", "已回复与空闲", "text.bubble")
-            if let address = UserDefaults.standard.string(forKey: "remotePanelURL"),
-               let url = URL(string: address), url.scheme == "https", url.host != nil {
-                Link(destination: url) {
-                    Label("远程面板", systemImage: "arrow.up.right.square")
-                        .font(.system(size: 13)).padding(.horizontal, 11).frame(height: 32)
-                }.help("在浏览器中打开远程面板")
+            if hasPanel {
+                nav("remote", "远程任务", "paperplane")
+                    .help("在 App 内新建远程任务或继续发送指令 (⌘⇧P)")
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
             }
             Divider().padding(.vertical, 9)
             HStack {
@@ -105,14 +107,15 @@ private struct Sidebar: View {
                 }
             }
             Spacer(minLength: 6)
-            if model.filter != "notebook" && model.filter != "tasks" {
+            if !["notebook", "tasks", "remote"].contains(model.filter) {
                 Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() }))
                     .toggleStyle(.checkbox).font(.system(size: 11))
                 if model.hidden > 0 && !model.showAll {
                     Text("已隐藏 \(model.hidden) 条辅助记录").font(.caption).foregroundColor(muted)
                 }
             }
-            Label(model.demo ? "演示模式" : "仅保存在本机", systemImage: model.demo ? "play.circle" : "internaldrive")
+            Label(model.demo ? "演示模式" : model.filter == "remote" ? "在远程电脑执行" : "仅保存在本机",
+                  systemImage: model.demo ? "play.circle" : model.filter == "remote" ? "network" : "internaldrive")
                 .font(.system(size: 11)).foregroundColor(muted).padding(.top, 10)
         }.padding(.horizontal, 15).padding(.vertical, 24).frame(width: 203)
             .frame(maxHeight: .infinity).background(Color(red: 0.91, green: 0.93, blue: 0.90))
@@ -126,6 +129,7 @@ private struct Sidebar: View {
         let active = model.filter == status
         let count: Int
         switch status {
+        case "remote": count = 0
         case "notebook": count = book.notes.count
         case "tasks": count = book.pendingCount
         case "unread": count = model.cards.filter(model.unread).count
@@ -138,8 +142,10 @@ private struct Sidebar: View {
                 Image(systemName: symbol).frame(width: 18)
                 Text(title)
                 Spacer()
-                Text("\(count)").monospacedDigit().font(.system(size: 12, weight: .medium))
+                if status != "remote" {
+                    Text("\(count)").monospacedDigit().font(.system(size: 12, weight: .medium))
                     .foregroundColor(active ? .white : status == "needs_you" && count > 0 ? statusTint(status) : muted)
+                }
             }.font(.system(size: 13, weight: active ? .semibold : .regular))
                 .foregroundColor(active ? .white : ink).padding(.horizontal, 10).frame(height: 36)
                 .background(active ? forest : Color.clear).cornerRadius(9).contentShape(Rectangle())
@@ -268,6 +274,14 @@ private struct SessionRow: View {
                         Text(card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(statusTint(card.status))
                         Text(card.project).lineLimit(1).truncationMode(.middle)
                         Spacer()
+                        if model.sending.contains(card.id) {
+                            ProgressView().controlSize(.small)
+                            Text("正在回复")
+                        } else if let note = model.delivery[card.id], !note.isEmpty {
+                            Label("查看发送结果", systemImage: "exclamationmark.circle")
+                        } else if !(model.drafts[card.id] ?? "").isEmpty {
+                            Text("草稿").foregroundColor(forest)
+                        }
                         Text(card.time).fixedSize()
                     }.font(.system(size: 11)).foregroundColor(muted)
                     Text(card.title).font(.system(size: 16, weight: .semibold)).lineLimit(1).help(card.title)

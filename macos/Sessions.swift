@@ -9,6 +9,7 @@ struct SessionCard: Codable, Identifiable, Equatable {
     let cwd, source, note, auxiliary: String
     let canReturn: Bool
     let returnReason: String
+    var replyBlock: String? = nil
     var turn: Int? = nil
     var reply: String? = nil
     var agentLabel: String? = nil

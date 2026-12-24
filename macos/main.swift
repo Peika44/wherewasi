@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 struct Snapshot: Codable { let cards: [SessionCard]; let hidden: Int }
-struct JumpResult: Codable { let ok: Bool; let message: String }
+struct JumpResult: Codable { let ok: Bool; let message: String; var reply: String? }
+struct ReplyRequest: Encodable { let id: String; let turn: Int; let prompt: String }
 struct BridgeConfig: Codable { let python, source: String }
 
 final class InboxModel: ObservableObject {
@@ -18,6 +19,9 @@ final class InboxModel: ObservableObject {
     private var refreshing = false
     @Published var loadedOnce = false
     @Published var jumping: String? = nil
+    @Published var sending = Set<String>()
+    @Published var drafts = [String: String]()
+    @Published var delivery = [String: String]()
     @Published var selected: SessionCard? = nil
     var onCount: ((Int) -> Void)?
     var timer: Timer?
@@ -52,7 +56,31 @@ final class InboxModel: ObservableObject {
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh(silent: true) }
     }
-    func bridge(_ args: [String]) throws -> Data {
+    func sendReply(_ card: SessionCard) {
+        guard !demo, let turn = card.turn, card.replyBlock == "", !sending.contains(card.id),
+              let text = drafts[card.id], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.unicodeScalars.count <= 6000 else { return }
+        let request = ReplyRequest(id: card.id, turn: turn, prompt: text)
+        sending.insert(card.id)
+        delivery[card.id] = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result: JumpResult
+            do {
+                let input = try JSONEncoder().encode(request)
+                result = try JSONDecoder().decode(JumpResult.self, from: self.bridge(["reply"], input: input))
+            } catch {
+                result = JumpResult(ok: false, message: "暂时无法确认发送结果，请先核对原会话。")
+            }
+            DispatchQueue.main.async {
+                self.sending.remove(card.id)
+                if result.ok && self.drafts[card.id] == text { self.drafts[card.id] = nil }
+                self.delivery[card.id] = result.message + (result.reply.map { "\n" + $0 } ?? "")
+                self.refresh(silent: true)
+            }
+        }
+    }
+
+    func bridge(_ args: [String], input: Data? = nil) throws -> Data {
         let url = Bundle.main.url(forResource: "bridge", withExtension: "json")!
         let config = try JSONDecoder().decode(BridgeConfig.self, from: Data(contentsOf: url))
         let process = Process(), pipe = Pipe()
@@ -64,9 +92,15 @@ final class InboxModel: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["PYTHONPATH"] = config.source
         process.environment = env
+        let stdin = Pipe()
+        if input != nil { process.standardInput = stdin }
         try process.run()
+        if let input {
+            defer { try? stdin.fileHandleForWriting.close() }
+            try stdin.fileHandleForWriting.write(contentsOf: input)
+        }
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + (input == nil ? 15 : 1830), execute: timeout)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         timeout.cancel()
@@ -259,6 +293,9 @@ struct CardDetail: View {
             Divider()
             scroller
             Divider()
+            if !model.demo {
+                composer.padding(.horizontal, 26).padding(.top, 12)
+            }
             footer.padding(.horizontal, 26).padding(.vertical, 14)
         }.frame(width: 640, height: min(720, (NSApp.mainWindow?.screen?.visibleFrame.height ?? 820) - 84))
             .background(paper).foregroundColor(ink).tint(forest)
@@ -269,6 +306,42 @@ struct CardDetail: View {
             }
             .onChange(of: card.latestReply) { _ in copied = false }
     }
+    @ViewBuilder private var composer: some View {
+        let busy = model.sending.contains(card.id)
+        let text = Binding<String>(get: { model.drafts[card.id] ?? "" },
+                                   set: { model.drafts[card.id] = $0 })
+        VStack(alignment: .leading, spacing: 7) {
+            if let message = model.delivery[card.id], !message.isEmpty {
+                ScrollView { Text(message).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(height: message.contains("\n") ? 90 : 36).foregroundColor(statusTint("needs_you"))
+            }
+            if busy {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在本机继续这条会话，可返回列表。请勿同时在原窗口输入。")
+                }
+            } else if let reason = card.replyBlock, !reason.isEmpty {
+                Label(reason, systemImage: "info.circle").foregroundColor(muted)
+            } else if card.replyBlock == "" {
+                HStack(alignment: .bottom, spacing: 10) {
+                    TextField("给 " + card.origin + " 发送下一条指令…", text: text, axis: .vertical)
+                        .lineLimit(2...5).textFieldStyle(.plain).font(.system(size: 14))
+                        .padding(10).background(Color.white).cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(ink.opacity(0.15)))
+                    Button { model.sendReply(card) } label: {
+                        Label("发送", systemImage: "paperplane.fill")
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                  text.wrappedValue.unicodeScalars.count > 6000)
+                }
+                Text(text.wrappedValue.unicodeScalars.count > 6000 ? "最多 6000 个字符" :
+                     "⌘↩ 发送 · 在本机用 CLI 续聊，原终端可能需重新载入。请勿两边同时输入。")
+                    .foregroundColor(muted)
+            }
+        }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     @ViewBuilder var scroller: some View {
         // Rendering to a file can't draw a scroll view's contents.
         if model.demo && CommandLine.arguments.contains("--render-demo") {
@@ -417,7 +490,7 @@ struct CardDetail: View {
             if card.canReturn {
                 Button { model.jump(card) } label: {
                     Label(model.jumping == card.id ? "正在打开…" : card.openLabel, systemImage: "arrow.up.right").padding(.horizontal, 6)
-                }.buttonStyle(.borderedProminent).controlSize(.large).tint(tint).keyboardShortcut(.defaultAction).disabled(model.jumping != nil)
+                }.buttonStyle(.borderedProminent).controlSize(.large).tint(tint).disabled(model.jumping != nil)
             }
         }.frame(minHeight: 30)
     }
@@ -491,6 +564,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         notebook.flush()
+        if !model.sending.isEmpty {
+            let wait = NSAlert()
+            wait.messageText = "本机还有任务正在回复"
+            wait.informativeText = "关闭窗口可让任务继续。请在收到结果后退出应用。"
+            wait.runModal()
+            return .terminateCancel
+        }
         guard notebook.dirty else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "备忘录还有未保存的修改"
