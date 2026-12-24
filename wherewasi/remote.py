@@ -486,8 +486,8 @@ def parse_event(agent, event):
 
 def progress_event(agent, event):
     """Public activity only: no reasoning, tool arguments, command output or file contents."""
-    if not isinstance(event, dict):
-        return ''
+    if not isinstance(event, dict) or event.get('parent_tool_use_id') or event.get('isSidechain'):
+        return ''  # a sub-agent's text may quote what it read
     kind = event.get('type')
     if agent == 'codex':
         if kind == 'turn.started':
@@ -549,22 +549,40 @@ LINGER_NOTE = ('本轮已完成，但 Agent 留下了仍在运行的后台进程
                '发送下一条 prompt 或停止任务时会一并关掉它；需要长期运行的服务，请让 agent 用 nohup 单独启动。')
 
 
+def without_linger_note(error):
+    return (error or '').replace(LINGER_NOTE, '').strip()
+
+
 def turn_ended(agent, event):
     """The agent's own end-of-turn event. Claude Code then keeps running until its background tasks exit."""
-    return isinstance(event, dict) and event.get('type') == ('turn.completed' if agent == 'codex' else 'result')
+    return isinstance(event, dict) and event.get('type') in (('turn.completed', 'turn.failed') if agent == 'codex' else ('result',))
 
 
 @contextlib.contextmanager
-def task_lock(tid, project=False):
+def task_lock(tid, project=False, supervisor=False):
     if len(tid) != 32 or any(c not in '0123456789abcdef' for c in tid):
         raise ValueError('无效任务编号')
-    with open(root() / (('project-' if project else '') + tid + '.lock'), 'a') as f:
+    with open(root() / (('supervisor-' if supervisor else 'project-' if project else '') + tid + '.lock'), 'a') as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             yield None
             return
         yield f
+
+
+def orphaned(tid, project):
+    """Something still holds this work's locks but no worker is looking after it: the agent inherits the
+    task and project locks, never the supervisor lock. Checked twice, since any fork copies locks briefly."""
+    for wait in (.3, 0):
+        with task_lock(project, supervisor=True) as mine:
+            if mine is None:
+                return False
+            with task_lock(project, project=True) as project_lock, task_lock(tid) as lock:
+                if project_lock is not None and lock is not None:
+                    return False
+        time.sleep(wait)
+    return True
 
 
 EVENT_LIMIT = 4 * 1024 * 1024
@@ -591,7 +609,8 @@ def compact_event(line, stream):
                 start = len(result)
             else:
                 result.extend(line[pos:match.start()])
-                if len(result) - start > 1024:
+                # Thousands of short strings add up too: past half the limit only ids and flags are kept.
+                if len(result) - start > (1024 if start < EVENT_LIMIT // 2 else 64):
                     del result[start:]
                     result.extend(b'[omitted]')
                 result.extend(b'"')
@@ -653,8 +672,8 @@ def finish_readers(readers, timeout):
 def worker(tid, argv_factory=agent_argv):
     with db() as c:
         project = task_row(c, tid)['project']
-    with task_lock(project, project=True) as project_lock:
-        if project_lock is not None:
+    with task_lock(project, supervisor=True) as mine, task_lock(project, project=True) as project_lock:
+        if mine is not None and project_lock is not None:
             _worker(tid, argv_factory, project_lock)
 
 
@@ -664,8 +683,10 @@ def _worker(tid, argv_factory, project_lock):
             return
         with db() as c:
             task = task_row(c, tid)
-            if task['state'] in ('running', 'stopping') or c.execute(
-                    'SELECT 1 FROM lingering WHERE task=?', (tid,)).fetchone():
+            # The lock is free, so an agent recorded as lingering is gone too (a reboot, say).
+            c.execute('DELETE FROM lingering WHERE task=?', (tid,))
+            c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(task['error']), tid))
+            if task['state'] in ('running', 'stopping'):
                 c.execute("UPDATE tasks SET state='uncertain',error='监督进程中断，未自动重发；请在本机检查',version=version+1 WHERE id=?", (tid,))
                 c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('running','accepted','queued')", (tid,))
                 return
@@ -689,6 +710,7 @@ def _worker(tid, argv_factory, project_lock):
         ended = threading.Event()
         readers = ()
         try:
+            prompt = (where_note() + command['prompt']).encode()
             # Child inherits the lock: a surviving orphan blocks another writer in this project.
             process = subprocess.Popen(argv_factory(task), cwd=task['path'], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -710,10 +732,11 @@ def _worker(tid, argv_factory, project_lock):
                         save_claude_limit(event.get('rate_limit_info'))
                     if ended.is_set():
                         continue
-                    progress = progress_event(task['agent'], event)
-                    if progress:
-                        with db() as c:
-                            c.execute('UPDATE activity SET progress=?,event_at=? WHERE task=?', (progress, time.time(), tid))
+                    with contextlib.suppress(Exception):  # progress is a courtesy; never lose the result over it
+                        progress = progress_event(task['agent'], event)
+                        if progress:
+                            with db() as c:
+                                c.execute('UPDATE activity SET progress=?,event_at=? WHERE task=?', (progress, time.time(), tid))
                     new_sid, text, failure = parse_event(task['agent'], event)
                     if new_sid:
                         sid = new_sid[:200]
@@ -734,16 +757,27 @@ def _worker(tid, argv_factory, project_lock):
                     err.extend(chunk)
                     del err[:-4096]
             def drain(pipe, read):
+                nonlocal error
                 with pipe:
-                    read()
+                    try:
+                        read()
+                    except Exception as exc:  # an unread failure must not look like success
+                        error = '无法解析 Agent 输出：' + type(exc).__name__ + '；请在本机检查'
+                        for _ in iter(lambda: pipe.read(65536), b''):
+                            pass
+
+            def feed():  # an agent that never reads its input must not keep us from stopping it
+                with contextlib.suppress(OSError):
+                    process.stdin.write(prompt)
+                with contextlib.suppress(OSError):
+                    process.stdin.close()
 
             reader = threading.Thread(target=drain, args=(process.stdout, read_output), daemon=True)
             reader.start()
             err_reader = threading.Thread(target=drain, args=(process.stderr, read_errors), daemon=True)
             err_reader.start()
             readers = (reader, err_reader)
-            process.stdin.write((where_note() + command['prompt']).encode())
-            process.stdin.close()
+            threading.Thread(target=feed, daemon=True).start()
             last_heartbeat = 0
             ended_seen = None
             while process.poll() is None:
@@ -762,12 +796,16 @@ def _worker(tid, argv_factory, project_lock):
                         lingering = True
                         break
                 time.sleep(.2)
+            if not lingering and not finish_readers(readers, 5):
+                # The agent left, but something it started still holds its output.
+                if ended.is_set() and not cancelled:
+                    lingering = True
+                else:
+                    uncertain = True
             if lingering:
                 note = LINGER_NOTE + ('\n' + note if note else '')
-            else:
-                if not finish_readers(readers, 5) or uncertain:
-                    error = '无法确认 Agent 子进程已退出，请在本机检查'
-                    uncertain = True
+            if uncertain:
+                error = '无法确认 Agent 子进程已退出，请在本机检查'
             if process.returncode and not cancelled:
                 why = stderr_tail(bytes(err))
                 error = error or ('Agent 未正常结束' + (f'：{why}' if why else '，请在本机检查登录、权限及 CLI 版本'))
@@ -779,29 +817,35 @@ def _worker(tid, argv_factory, project_lock):
             error = '无法执行 Agent：' + type(exc).__name__ + '；请检查本机安装、登录和项目目录'
             if process and process.poll() is None:
                 uncertain = not terminate_group(process)
-            if process and process.stdin and not process.stdin.closed:
-                with contextlib.suppress(OSError):
-                    process.stdin.close()
             if process and readers:
                 uncertain = not finish_readers(readers, 2) or uncertain
-        with db() as c:
-            cancelled = cancelled or bool(task_row(c, tid)['cancel'])
-            if lingering:
-                c.execute('INSERT INTO lingering VALUES(?)', (tid,))
-            card = heuristic_card(task['title'], [{'role': 'assistant', 'text': reply}])
-            if uncertain:
-                state = 'uncertain'
-            elif cancelled:
-                state = 'stopping' if lingering else 'stopped'
-            else:
-                state = 'failed' if error else 'needs_you' if card['decide'] else 'idle'
-            c.execute('UPDATE tasks SET state=?,session=?,reply=?,error=?,updated=?,version=version+1 WHERE id=?',
-                      (state, sid, reply, error or note, time.time(), tid))
-            c.execute('UPDATE commands SET state=?,prompt=? WHERE id=?',
-                      ('uncertain' if uncertain else 'cancelled' if cancelled else 'failed' if error else 'completed', '', command['id']))
-            if not lingering:
-                c.execute("UPDATE commands SET state=? WHERE task=? AND kind='stop' AND state='accepted'",
-                          ('uncertain' if uncertain else 'completed', tid))
+        ended_group = cancelled
+        while True:
+            with db() as c:
+                cancelled = cancelled or bool(task_row(c, tid)['cancel'])
+                # A stop can land just as the agent exits by itself: what it started is still ours to end.
+                if not cancelled or lingering or ended_group or process is None:
+                    if lingering:
+                        c.execute('INSERT INTO lingering VALUES(?)', (tid,))
+                    card = heuristic_card(task['title'], [{'role': 'assistant', 'text': reply}])
+                    if uncertain:
+                        state = 'uncertain'
+                    elif cancelled:
+                        state = 'stopping' if lingering else 'stopped'
+                    else:
+                        state = 'failed' if error else 'needs_you' if card['decide'] else 'idle'
+                    c.execute('UPDATE tasks SET state=?,session=?,reply=?,error=?,updated=?,version=version+1 WHERE id=?',
+                              (state, sid, reply, error or note, time.time(), tid))
+                    c.execute('UPDATE commands SET state=?,prompt=? WHERE id=?',
+                              ('uncertain' if uncertain else 'cancelled' if cancelled else 'failed' if error else 'completed', '', command['id']))
+                    if not lingering:
+                        c.execute("UPDATE commands SET state=? WHERE task=? AND kind='stop' AND state='accepted'",
+                                  ('uncertain' if uncertain else 'completed', tid))
+                    break
+            ended_group = True
+            uncertain = not terminate_group(process)
+            uncertain = not finish_readers(readers, 2) or uncertain
+            error = '无法确认 Agent 子进程已退出，请在本机检查' if uncertain else ''
         if lingering:
             linger(tid, process, readers)
 
@@ -809,30 +853,46 @@ def _worker(tid, argv_factory, project_lock):
 def linger(tid, process, readers):
     """The turn is recorded; the agent still runs for what it left behind and holds the task's locks.
     Leave it be until the next prompt or a stop needs the task, then end it so a new worker can start."""
+    ended_group = False
     cleaned = True
-    while process.poll() is None:
+    while process.poll() is None or any(reader.is_alive() for reader in readers):
         with db() as c:
             row = task_row(c, tid)
         if row['cancel'] or row['state'] == 'queued':
             cleaned = terminate_group(process)
+            ended_group = True
             break
         time.sleep(.5)
-    cleaned = finish_readers(readers, 2) and cleaned
-    with db() as c:
-        c.execute('DELETE FROM lingering WHERE task=?', (tid,))
-        if not cleaned:
-            c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
-                      ('无法确认后台进程已退出，未启动下一轮；请在本机检查', time.time(), tid))
-            c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('queued','accepted')", (tid,))
-        elif task_row(c, tid)['cancel']:
-            c.execute("UPDATE tasks SET state='stopped',version=version+1,updated=? WHERE id=?", (time.time(), tid))
-            c.execute("UPDATE commands SET state='completed' WHERE task=? AND state='accepted'", (tid,))
+    while True:
+        cleaned = finish_readers(readers, 2) and cleaned
+        with db() as c:
+            row = task_row(c, tid)
+            if not row['cancel'] or ended_group:
+                c.execute('DELETE FROM lingering WHERE task=?', (tid,))
+                c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(row['error']), tid))
+                if not cleaned:
+                    c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
+                              ('无法确认后台进程已退出，未启动下一轮；请在本机检查', time.time(), tid))
+                    c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('queued','accepted')", (tid,))
+                elif row['cancel']:
+                    c.execute("UPDATE tasks SET state='stopped',version=version+1,updated=? WHERE id=?", (time.time(), tid))
+                    c.execute("UPDATE commands SET state='completed' WHERE task=? AND state='accepted'", (tid,))
+                return
+        cleaned = terminate_group(process)
+        ended_group = True
 
 
 def dispatch():
     with db() as c:
-        ids = [r[0] for r in c.execute("SELECT id FROM tasks WHERE state IN ('queued','running','stopping')")]
-    for tid in ids:
+        rows = [tuple(r) for r in c.execute("""SELECT id,project FROM tasks WHERE state IN ('queued','running','stopping')
+            OR (state NOT IN ('uncertain','stopped') AND id IN (SELECT task FROM lingering))""")]
+    for tid, project in rows:
+        if orphaned(tid, project):
+            with db() as c:
+                c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
+                          ('监督进程已中断，但仍有进程占用这个项目，未启动下一轮；请在本机结束它', time.time(), tid))
+                c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('running','accepted','queued')", (tid,))
+            continue
         with task_lock(tid) as lock:
             if lock is None:
                 continue
@@ -847,8 +907,8 @@ def close_task(tid):
     """Local-only recovery after checking the agent; never closes a held process lock."""
     with db() as c:
         project = task_row(c, tid)['project']
-    with task_lock(project, project=True) as project_lock, task_lock(tid) as lock:
-        if project_lock is None or lock is None:
+    with task_lock(project, supervisor=True) as mine, task_lock(project, project=True) as project_lock, task_lock(tid) as lock:
+        if mine is None or project_lock is None or lock is None:
             raise Conflict('仍有进程持有任务或项目锁；请先在本机停止该进程')
         with db() as c:
             c.execute('DELETE FROM lingering WHERE task=?', (tid,))

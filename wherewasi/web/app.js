@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let token = '', data = null, selected = null, filter = 'all', busy = false, lastOK = 0, connected = false;
+let token = '', data = null, selected = null, filter = 'all', busy = false, lastOK = 0, connected = false, asked = 0, shown = 0;
 // Keep a request's ID across uncertain network failures; never silently replay.
 let retry = null;
 const drafts = new Map();
@@ -52,8 +52,10 @@ function render(){
 }
 async function refresh(){
  if(!token)return;
- try{data=await api('/api/snapshot');lastOK=Date.now();connected=true;$('connection').textContent=`已连接 · 刚刚同步 · 执行在服务所在电脑`;render();}
- catch(e){connected=false;if(data)render();$('connection').textContent=`连接中断 · ${lastOK?'最后同步于 '+ago(lastOK/1000):'尚未同步'} · 暂停发送`; if(e.status===401)lock();}
+ // Answers can overtake each other, or arrive after the page was locked: show only newer ones for this key.
+ const key=token, turn=++asked, stale=()=>token!==key||turn<shown;
+ try{const next=await api('/api/snapshot');if(stale())return;shown=turn;data=next;lastOK=Date.now();connected=true;$('connection').textContent=`已连接 · 刚刚同步 · 执行在服务所在电脑`;render();}
+ catch(e){if(stale())return;connected=false;if(data)render();$('connection').textContent=`连接中断 · ${lastOK?'最后同步于 '+ago(lastOK/1000):'尚未同步'} · 暂停发送`; if(e.status===401)lock();}
 }
 function updateDetail(){
  const task=(selected.watched?data.watched:data.tasks).find(t=>t.id===selected.id);if(!task)return;
@@ -74,15 +76,16 @@ function openDetail(id,watched){saveDraft();selected={id,watched};$('followup').
 $('followup').oninput=saveDraft;
 $('detail').addEventListener('close',()=>{if(!$('detail').open){saveDraft();selected=null;}});
 async function send(body){
- if(busy)return;
- if(Date.now()-lastOK>15000){error('连接已过期，请等待重新同步后发送');return;}
+ if(busy){error('上一个操作还在提交，请稍后再点一次');return;}
+ if(!connected||Date.now()-lastOK>15000){error('连接已中断或过期，请等待重新同步后发送');return;}
  busy=true;error('');
+ const key=token;
  const content=JSON.stringify({...body,version:undefined});
  const request=retry?.content===content?retry.request:{...body,requestId:crypto.randomUUID()};
  retry={content,request};
  document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=true);
- try{const result=await api('/api/command',request);retry=null;await refresh();return result;}
- catch(e){if(e.status)retry=null;error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
+ try{const result=await api('/api/command',request);if(token!==key)return;retry=null;await refresh();return token===key?result:undefined;}
+ catch(e){if(token!==key)return;if(e.status)retry=null;error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
  finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
 }
 // The key stays on this device (localStorage of this origin only) until it stops working or you lock.
@@ -110,8 +113,8 @@ function fillProjects(pick){$('project').replaceChildren(...data.projects.map(p=
 $('new').onclick=()=>{error('');if(!data.projects.length&&!data.canCreateProjects){error('请先在本机运行 wwi remote add-project 名称 项目目录');return;}fillProjects();showLimit();$('newProjectToggle').hidden=!data.canCreateProjects;$('newProject').hidden=!(data.canCreateProjects&&!data.projects.length);$('create').showModal();};
 $('newProjectToggle').onclick=()=>{$('newProject').hidden=!$('newProject').hidden;if(!$('newProject').hidden)$('newProjectName').focus();};
 $('makeProject').onclick=async()=>{const input=$('newProjectName');if(!input.reportValidity()||!input.value)return;
- $('makeProject').disabled=true;
- try{const result=await api('/api/project',{name:input.value});data=await api('/api/snapshot');lastOK=Date.now();render();fillProjects(result.project);input.value='';$('newProject').hidden=true;$('projectError').textContent='';}
+ $('makeProject').disabled=true;const key=token;
+ try{const result=await api('/api/project',{name:input.value});const next=await api('/api/snapshot');if(token!==key)return;data=next;lastOK=Date.now();render();fillProjects(result.project);input.value='';$('newProject').hidden=true;$('projectError').textContent='';}
  catch(e){$('projectError').textContent=e.message;}finally{$('makeProject').disabled=false;}};  // the page's own error bar sits under the modal
 $('createForm').onsubmit=async e=>{e.preventDefault();const result=await send({kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value});if(result){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
 $('sendForm').onsubmit=async e=>{e.preventDefault();const task=data.tasks.find(t=>t.id===selected.id);const key=draftKey(), prompt=$('followup').value;const result=await send({kind:'send',task:task.id,version:task.version,prompt});if(result&&drafts.get(key)===prompt){drafts.delete(key);if(draftKey()===key)$('followup').value='';}};

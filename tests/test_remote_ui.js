@@ -12,7 +12,7 @@ function panel(){
   return elements.get(id);
  };
  const context = vm.createContext({document:{getElementById:get,querySelectorAll:()=>[]},
-  localStorage:{getItem:()=>'',removeItem(){}},setInterval(){},console,confirm:()=>false});
+  localStorage:{getItem:()=>'',removeItem(){}},setInterval(){},console,crypto:require('node:crypto').webcrypto,confirm:()=>false});
  vm.runInContext(fs.readFileSync('wherewasi/web/app.js','utf8'),context);
  vm.runInContext(`data={tasks:['a','b'].map(id=>({id,state:'failed',session:'s',agent:'codex',title:id,updated:0})),watched:[],commands:[]};`,context);
  return {get,run:code=>vm.runInContext(code,context)};
@@ -51,4 +51,25 @@ test('runtime distinguishes a live process, silence, stale heartbeat and disconn
  p.run('connected=false');
  assert.match(p.run("runtimeText({state:'running',started:900,heartbeat:999})"),/连接中断/);
  assert.equal(p.run("runtimeText({state:'idle'})"),'');
+});
+
+test('locking discards answers that arrive later, and older snapshots never replace newer ones',async()=>{
+ const p=panel();
+ p.run("render=()=>{};token='k';waiting=[];api=()=>new Promise(r=>waiting.push(r));");
+ const first=p.run('refresh()'), second=p.run('refresh()');
+ p.run("waiting[1]({tasks:['new']})");await second;
+ p.run("waiting[0]({tasks:['old']})");await first;
+ assert.equal(p.run('data.tasks[0]'),'new');
+ const late=p.run('refresh()');p.run("lock();waiting[2]({tasks:['secret']})");await late;
+ assert.equal(p.run('data'),null);
+ p.run("token='k';connected=true;lastOK=Date.now()");
+ const sent=p.run("send({kind:'create'})");p.run("lock();waiting[3]({task:'a'})");
+ assert.equal(await sent,undefined);
+});
+test('a stop during another request, or while disconnected, says so instead of vanishing',async()=>{
+ const p=panel();
+ p.run('connected=true;lastOK=Date.now();busy=true');
+ await p.run("send({kind:'stop'})");assert.match(p.get('error').textContent,/稍后再点/);
+ p.run('busy=false;connected=false');
+ await p.run("send({kind:'stop'})");assert.match(p.get('error').textContent,/连接已中断/);
 });
