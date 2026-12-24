@@ -358,7 +358,7 @@ class Go(Base):
 
 
 class CodexClients(Base):
-    """Only terminal Codex counts: not the Desktop app (ChatGPT), not its background model calls."""
+    """Terminal Codex notifies; the ChatGPT app's threads are only listed; its background model calls are ignored."""
 
     def setUp(self):
         super().setUp()
@@ -380,13 +380,19 @@ class CodexClients(Base):
         self.assertFalse(told)
         self.assertTrue(chained)
 
-    def test_desktop_app_is_ignored_and_forgotten(self):
-        store.update_session("codex:d1", {"agent": "codex", "project": "ji", "status": "idle"})
+    def test_desktop_app_is_listed_without_a_notification(self):
         codex_rollout("d1", originator="Codex Desktop")
         told, chained = self.turn("d1", chain_to=True)
-        self.assertIsNone(store.get_session("codex:d1"))
+        self.assertEqual(store.get_session("codex:d1")["app"], "chatgpt")
         self.assertFalse(told)
         self.assertTrue(chained)
+
+    def test_a_hooked_desktop_turn_is_not_recorded_twice(self):
+        store.update_session("codex:d2", {"agent": "codex", "app": "chatgpt", "hooked": True, "status": "idle", "turn": 4,
+                                          "last_user": "hi"})
+        codex_rollout("d2", originator="Codex Desktop")
+        self.turn("d2")
+        self.assertEqual(store.get_session("codex:d2")["turn"], 4)
 
     def test_terminal_codex_still_counts(self):
         path = codex_rollout("t1", originator="codex-tui")

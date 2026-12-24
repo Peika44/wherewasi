@@ -18,7 +18,26 @@
       "note": "",
       "auxiliary": "",
       "canReturn": true,
-      "returnReason": "返回已记录的终端"
+      "returnReason": "返回终端会话",
+      "agentLabel": "Claude Code",
+      "messages": [
+        {
+          "role": "user",
+          "text": "让 Open Oura 在手机上跑起来"
+        },
+        {
+          "role": "assistant",
+          "text": "可以。先在 mini 上构建，再装到手机。"
+        },
+        {
+          "role": "user",
+          "text": "那就这样做，顺便备份代码"
+        },
+        {
+          "role": "assistant",
+          "text": "## 已经完成\n- 在 **MacBook** 上写代码，在 mini 上构建\n- mini 会自动续签\n- 代码已备份到私有仓库\n\n下一步：在 iPhone 的「设置 → 通用 → VPN 与设备管理」里信任开发者证书。"
+        }
+      ]
     },
     {
       "id": "notify",
@@ -36,8 +55,19 @@
       "source": "heuristic",
       "note": "",
       "auxiliary": "",
-      "canReturn": false,
-      "returnReason": "未记录可定位的终端；请手动返回原会话"
+      "canReturn": true,
+      "returnReason": "在 ChatGPT 中打开",
+      "agentLabel": "ChatGPT app",
+      "messages": [
+        {
+          "role": "user",
+          "text": "通知太多了，只在需要我的时候提醒"
+        },
+        {
+          "role": "assistant",
+          "text": "已改成只在需要你时提醒。普通回合结束不再通知。"
+        }
+      ]
     },
     {
       "id": "ui",
@@ -55,8 +85,15 @@
       "source": "heuristic",
       "note": "",
       "auxiliary": "",
-      "canReturn": false,
-      "returnReason": "未记录可定位的终端；请手动返回原会话"
+      "canReturn": true,
+      "returnReason": "在 Claude 中打开",
+      "agentLabel": "Claude app",
+      "messages": [
+        {
+          "role": "user",
+          "text": "把会话整理成卡片，窄窗口也要能看"
+        }
+      ]
     }
   ]
 }

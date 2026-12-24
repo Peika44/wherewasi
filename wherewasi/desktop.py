@@ -4,11 +4,14 @@ import os
 import sys
 
 from . import cli, focus, semantics, store
+from .text import strip_wrappers, trunc
 
 
 def return_target(sess):
     """Conservative capability, not a promise that OS automation will succeed."""
     term = sess.get('term') or {}
+    if sess.get('app') in focus.APPS:
+        return True, f"在 {focus.APPS[sess['app']][0]} 中打开"  # the app keeps the conversation after its process ends
     if cli.live_status(sess) == 'ended':
         return False, '会话已结束'
     if term.get('tmux_pane'):
@@ -24,6 +27,34 @@ def return_target(sess):
     return False, '未记录可定位的终端；请手动返回原会话'
 
 
+AGENT_LABELS = {'claude': 'Claude Code', 'codex': 'Codex'}
+
+
+def agent_label(sess):
+    """Where the conversation is, as you would name it."""
+    if sess.get('app') in focus.APPS:
+        return focus.APPS[sess['app']][0] + ' app'
+    return AGENT_LABELS.get(sess.get('agent'), sess.get('agent') or '?')
+
+
+def messages(sess):
+    """The saved conversation as turns: what you said, then the agent's last reply to it. Oldest first."""
+    turns = []
+    for m in sess.get('recent') or []:
+        text = strip_wrappers(m.get('text')) if m.get('role') == 'user' else semantics.readable_reply(m.get('text'))
+        if m.get('role') not in ('user', 'assistant') or not text:
+            continue
+        if m['role'] == 'assistant' and turns and turns[-1]['role'] == 'assistant':
+            turns.pop()  # an earlier remark in the same turn
+        turns.append(dict(role=m['role'], text=text))
+    asked = strip_wrappers(sess.get('last_user'))
+    said = next((t['text'] for t in reversed(turns) if t['role'] == 'user'), '')
+    saved = sess.get('card_turn') == sess.get('turn')  # the saved conversation includes the latest turn
+    if asked and not saved and (sess.get('status') == 'working' or trunc(said, 300) != asked):
+        turns.append(dict(role='user', text=asked))
+    return turns
+
+
 def snapshot(show_all=False):
     sessions = store.load_sessions()
     hidden = sum(bool(semantics.auxiliary_reason(s)) for s in sessions.values())
@@ -35,10 +66,12 @@ def snapshot(show_all=False):
         cards.append(dict(id=sess['key'], title=semantics.task_title(sess), project=view['project'],
                           agent=view['agent'], status=state, time=view['ago'], progress=progress,
                           progressLabel='最近回复（节选）' if source == 'reply' else '已有进展',
-                          reply=semantics.readable_reply(semantics.latest_reply(sess.get('recent'))),
+                          reply='' if semantics.unanswered(sess, state) else
+                          semantics.readable_reply(semantics.latest_reply(sess.get('recent'))),
                           action=view['decide'], hasAction=view['has_action'], options=view['options'],
                           cwd=view['cwd'], source=view['source'], note=view['note'],
                           auxiliary=semantics.auxiliary_reason(sess),
+                          agentLabel=agent_label(sess), messages=messages(sess),
                           canReturn=can_return, returnReason=return_reason))
     return dict(cards=cards, hidden=hidden)
 

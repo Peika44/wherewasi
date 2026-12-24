@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+struct Message: Codable { let role, text: String }
 struct SessionCard: Codable, Identifiable {
     let id, title, project, agent, status, time, progress, progressLabel, action: String
     let hasAction: Bool
@@ -9,6 +10,12 @@ struct SessionCard: Codable, Identifiable {
     let canReturn: Bool
     let returnReason: String
     var reply: String? = nil
+    var agentLabel: String? = nil
+    var messages: [Message]? = nil
+    var origin: String { agentLabel ?? agent }
+    var unanswered: Bool { (messages ?? []).isEmpty ? (reply ?? "").isEmpty : messages?.last?.role == "user" }
+    /// The button's words: which app opens, or just "the session" for a terminal.
+    var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
 }
 struct Snapshot: Codable { let cards: [SessionCard]; let hidden: Int }
 struct JumpResult: Codable { let ok: Bool; let message: String }
@@ -31,7 +38,7 @@ final class InboxModel: ObservableObject {
     let demo = CommandLine.arguments.contains("--demo")
     var filtered: [SessionCard] {
         cards.filter { (filter == "all" || $0.status == filter) &&
-            (query.isEmpty || "\($0.title) \($0.project) \($0.agent)".localizedCaseInsensitiveContains(query)) }
+            (query.isEmpty || "\($0.title) \($0.project) \($0.agent) \($0.origin)".localizedCaseInsensitiveContains(query)) }
     }
     func start() {
         refresh()
@@ -113,13 +120,45 @@ func label(_ status: String) -> String {
     }
 }
 
+/// The one thing to know about a session: do you have to do something?
+func verdict(_ card: SessionCard) -> (title: String, symbol: String) {
+    if card.hasAction { return ("需要你处理", "hand.raised.fill") }
+    switch card.status {
+    case "working": return ("正在处理，不用管它", "circle.dotted")
+    case "ended": return ("会话已结束", "checkmark.circle")
+    default: return card.unanswered ? ("这一轮没有回复，可能中途停了", "pause.circle") : ("它回复了，没发现需要你做的事", "checkmark.circle")
+    }
+}
+
+/// Agent replies are Markdown. Line by line: headings, bullets and inline styles; everything else as written.
+func markdown(_ text: String) -> AttributedString {
+    var out = AttributedString(), fenced = false
+    for (n, raw) in text.components(separatedBy: "\n").enumerated() {
+        if n > 0 { out += AttributedString("\n") }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") { fenced.toggle(); continue }
+        if fenced { var code = AttributedString(raw); code.font = .system(size: 12, design: .monospaced); out += code; continue }
+        var line = raw, heading = false
+        if let mark = trimmed.range(of: "^#{1,6} +", options: .regularExpression) { line = String(trimmed[mark.upperBound...]); heading = true }
+        else if let mark = line.range(of: "^\\s*[-*] +", options: .regularExpression) {
+            line = line[mark].prefix { $0 == " " } + "•  " + line[mark.upperBound...]
+        }
+        var part = (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line)
+        // An agent's links can name local files or other apps: only web links stay clickable.
+        for run in part.runs where run.link != nil && !["http", "https"].contains(run.link?.scheme?.lowercased() ?? "") { part[run.range].link = nil }
+        if heading { part.font = .system(size: 14, weight: .semibold) }
+        out += part
+    }
+    return out
+}
+
 struct SessionTile: View {
     let card: SessionCard
     @ObservedObject var model: InboxModel
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Text(card.agent.uppercased()).font(.system(size: 10, weight: .bold, design: .monospaced))
+                Text(card.origin).font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 8).padding(.vertical, 5).background(paper).cornerRadius(5)
                 Text(card.project).font(.system(size: 12)).foregroundColor(muted).lineLimit(1)
                 Spacer()
@@ -138,7 +177,7 @@ struct SessionTile: View {
                 }.foregroundColor(statusTint(card.status)).padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .background(statusTint(card.status).opacity(0.07)).cornerRadius(9)
             } else {
-                Label(card.status == "working" ? "Agent 正在处理" : "未识别到明确待办", systemImage: card.status == "working" ? "circle.dotted" : "checkmark")
+                Label(verdict(card).title, systemImage: verdict(card).symbol)
                     .font(.system(size: 11)).foregroundColor(muted)
             }
             HStack {
@@ -146,11 +185,10 @@ struct SessionTile: View {
                 Spacer()
                 if card.canReturn {
                     Button { model.jump(card) } label: {
-                        Label(model.jumping == card.id ? "正在定位…" : "返回会话", systemImage: "arrow.up.right")
+                        Label(model.jumping == card.id ? "正在打开…" : card.openLabel, systemImage: "arrow.up.right")
                     }.buttonStyle(.borderedProminent).tint(statusTint(card.status)).disabled(model.jumping != nil)
                 } else {
-                    Label("需手动返回", systemImage: "arrow.up.right.square").font(.system(size: 11)).foregroundColor(muted)
-                        .help(card.returnReason)
+                    Text(card.returnReason).font(.system(size: 11)).foregroundColor(muted).lineLimit(1).help(card.returnReason)
                 }
             }
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -165,40 +203,111 @@ struct CardDetail: View {
     let card: SessionCard
     @ObservedObject var model: InboxModel
     @State private var technical = false
+    @State private var earlier = false
+    @State private var fullPrompt = false
+    /// Where the latest exchange starts: your last message.
+    private var split: Int { card.messages?.lastIndex { $0.role == "user" } ?? 0 }
+    private var tint: Color { statusTint(card.status) }
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack { Text(label(card.status)).foregroundColor(statusTint(card.status)); Spacer(); Button("关闭") { model.selected = nil }.keyboardShortcut(.cancelAction) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text(card.title).font(.system(size: 26, weight: .semibold))
-                    Text("\(card.project) · \(card.agent) · \(card.time)").foregroundColor(muted)
-                    if card.progressLabel != "最近回复（节选）" || (card.reply ?? "").isEmpty {
-                        field(card.progressLabel, card.progress)
-                    }
-                    if let reply = card.reply, !reply.isEmpty {
-                        field(card.status == "working" ? "已保存回复（本轮进行中）" : "最近回复（已保存内容）", reply)
-                        Text("保留原有采集长度限制；长回复的中间部分可能省略。").font(.caption).foregroundColor(muted)
-                    }
-                    field(card.hasAction ? "下一步，需要你" : "需要你做什么", card.action)
-                    ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
-                        Text("\(index + 1).  \(option)").padding(10).frame(maxWidth: .infinity, alignment: .leading).background(paper).cornerRadius(7)
-                    }
-                    if !card.note.isEmpty { field("你的笔记", card.note) }
-                    if !card.canReturn { Label(card.returnReason, systemImage: "info.circle").font(.callout).foregroundColor(muted) }
-                    DisclosureGroup("技术详情", isExpanded: $technical) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            field("目录", card.cwd); field("会话 ID", card.id); field("摘要来源", card.source)
-                            if !card.auxiliary.isEmpty { field("辅助记录", card.auxiliary) }
-                        }.padding(.top, 12)
-                    }.foregroundColor(muted)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            header.padding(.horizontal, 26).padding(.top, 22).padding(.bottom, 16)
+            Divider()
+            scroller
+            Divider()
+            footer.padding(.horizontal, 26).padding(.vertical, 14)
+        }.frame(width: 640, height: 720).background(paper).foregroundColor(ink)
+    }
+    @ViewBuilder var scroller: some View {
+        // Rendering to a file can't draw a scroll view's contents.
+        if model.demo { content.frame(maxHeight: .infinity, alignment: .top).clipped() } else { ScrollView { content } }
+    }
+    var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(card.origin).font(.system(size: 11, weight: .semibold)).padding(.horizontal, 8).padding(.vertical, 4).background(Color.white).cornerRadius(5)
+                Text("\(card.project) · \(card.time)").font(.system(size: 12)).foregroundColor(muted).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button { model.selected = nil } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }
+                    .buttonStyle(.borderless).keyboardShortcut(.cancelAction).help("关闭").accessibilityLabel("关闭")
             }
-            if card.canReturn { Button("返回会话 ↗") { model.jump(card) }.buttonStyle(.borderedProminent).tint(statusTint(card.status)).disabled(model.jumping != nil) }
-            if !model.message.isEmpty { Text(model.message).font(.callout).foregroundColor(muted) }
-        }.padding(28).frame(width: 580, height: 610).background(paper).foregroundColor(ink)
+            Text(card.title).font(.system(size: 20, weight: .semibold)).lineLimit(2).textSelection(.enabled)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    var content: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            status
+            conversation
+            if !card.note.isEmpty { field("你的笔记", card.note) }
+            DisclosureGroup("技术详情", isExpanded: $technical) {
+                VStack(alignment: .leading, spacing: 10) {
+                    field("目录", card.cwd); field("会话 ID", card.id); field("摘要来源", card.source)
+                    if !card.auxiliary.isEmpty { field("辅助记录", card.auxiliary) }
+                }.padding(.top, 12).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.system(size: 12)).foregroundColor(muted)
+        }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
+    }
+    var status: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(verdict(card).title, systemImage: verdict(card).symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(tint)
+            if card.hasAction {
+                Text(card.action).font(.system(size: 16, weight: .medium)).lineSpacing(4).textSelection(.enabled).lineLimit(fullPrompt ? nil : 2).help(card.action)
+                ForEach(Array(card.options.enumerated()), id: \.offset) { index, option in
+                    Text("\(index + 1).  \(option)").font(.system(size: 13)).textSelection(.enabled).lineLimit(fullPrompt ? nil : 1).help(option)
+                        .padding(.horizontal, 10).padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).background(Color.white).cornerRadius(7)
+                }
+                if !fullPrompt && (card.action.count > 60 || card.options.contains { $0.count > 36 }) {
+                    Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11))
+                }
+            }
+        }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(tint.opacity(0.09)).cornerRadius(11)
+    }
+    @ViewBuilder var conversation: some View {
+        let all = card.messages ?? []
+        if all.isEmpty {
+            field(card.progressLabel, (card.reply ?? "").isEmpty ? card.progress : card.reply!)
+        } else {
+            if split > 0 {
+                DisclosureGroup("更早的对话（\(all[..<split].filter { $0.role == "user" }.count) 轮）", isExpanded: $earlier) {
+                    VStack(alignment: .leading, spacing: 14) { ForEach(0..<split, id: \.self) { bubble(all[$0]) } }.padding(.top, 12)
+                }.font(.system(size: 12)).foregroundColor(muted)
+            }
+            ForEach(split..<all.count, id: \.self) { bubble(all[$0], short: !fullPrompt) }
+            if card.status == "working", card.unanswered {
+                Label("正在写回复…", systemImage: "ellipsis").font(.system(size: 12)).foregroundColor(muted)
+            } else if card.unanswered {
+                Text("没有保存到这一轮的回复，打开原会话查看。").font(.system(size: 12)).foregroundColor(muted)
+            }
+        }
+    }
+    /// short: keep a long prompt of yours from pushing the reply off the first screen.
+    func bubble(_ message: Message, short: Bool = false) -> some View {
+        let mine = message.role == "user"
+        let lines = card.hasAction ? 2 : 5  // the ask above already takes room
+        let long = message.text.count > lines * 40 || message.text.filter { $0 == "\n" }.count >= lines
+        return VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
+            Text(mine ? "你" : card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(mine ? AttributedString(message.text) : markdown(message.text)).font(.system(size: 13)).foregroundColor(ink).lineSpacing(4).textSelection(.enabled)
+                    .lineLimit(mine && long && short ? lines : nil)
+                if mine && long && short { Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11)) }
+                if message.text.contains("\n…\n") { Text("中间省略了一段，完整内容在原会话里。").font(.system(size: 11)).foregroundColor(muted) }
+            }.padding(13).background(mine ? statusTint("working").opacity(0.13) : Color.white).cornerRadius(11)
+        }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading).padding(mine ? .leading : .trailing, mine ? 70 : 20)
+    }
+    var footer: some View {
+        HStack(spacing: 12) {
+            if !model.message.isEmpty { Text(model.message).font(.system(size: 12)).foregroundColor(muted).lineLimit(2) }
+            else if !card.canReturn { Label(card.returnReason, systemImage: "info.circle").font(.system(size: 12)).foregroundColor(muted).lineLimit(2) }
+            Spacer()
+            if card.canReturn {
+                Button { model.jump(card) } label: {
+                    Label(model.jumping == card.id ? "正在打开…" : card.openLabel, systemImage: "arrow.up.right").padding(.horizontal, 6)
+                }.buttonStyle(.borderedProminent).controlSize(.large).tint(tint).keyboardShortcut(.defaultAction).disabled(model.jumping != nil)
+            }
+        }.frame(minHeight: 30)
     }
     func field(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) { Text(title).font(.caption).foregroundColor(muted); Text(value).textSelection(.enabled).lineSpacing(5) }
+        VStack(alignment: .leading, spacing: 6) { Text(title).font(.system(size: 11, weight: .semibold)).foregroundColor(muted); Text(value).font(.system(size: 13)).foregroundColor(ink).textSelection(.enabled).lineSpacing(4) }
     }
 }
 
@@ -250,7 +359,7 @@ struct InboxView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 25) {
                         if model.filtered.isEmpty {
-                            VStack(spacing: 12) { Image(systemName: "tray").font(.largeTitle); Text(!model.loadedOnce && model.loading ? "正在读取本地会话…" : model.filter == "needs_you" ? "目前没有会话需要你处理" : "没有匹配的会话").font(.title3); Text(model.cards.isEmpty ? "继续使用已安装 hooks 的 Claude 或 Codex，会话会自动出现在这里。" : "可以切换分类，或清空搜索查看其他会话。").font(.callout).foregroundColor(muted) }.frame(maxWidth: .infinity).padding(50)
+                            VStack(spacing: 12) { Image(systemName: "tray").font(.largeTitle); Text(!model.loadedOnce && model.loading ? "正在读取本地会话…" : model.filter == "needs_you" ? "目前没有会话需要你处理" : "没有匹配的会话").font(.title3); Text(model.cards.isEmpty ? "Claude Code、Codex，以及 Claude 和 ChatGPT 桌面 app 里在本机运行的对话，会自动出现在这里。" : "可以切换分类，或清空搜索查看其他会话。").font(.callout).foregroundColor(muted) }.frame(maxWidth: .infinity).padding(50)
                         }
                         ForEach(groups, id: \.self) { status in
                             let cards = model.filtered.filter { $0.status == status }
@@ -313,6 +422,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Reproducible rendering of our own demo view, not a desktop capture.
         if let at = CommandLine.arguments.firstIndex(of: "--render-demo"), at + 1 < CommandLine.arguments.count, model.demo {
             let path = CommandLine.arguments[at + 1]
+            if let d = CommandLine.arguments.firstIndex(of: "--detail"), d + 1 < CommandLine.arguments.count {  // a card's details instead
+                let id = CommandLine.arguments[d + 1]
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    guard let card = self.model.cards.first(where: { $0.id == id }) else { return }
+                    self.window.minSize = .zero
+                    self.window.contentView = NSHostingView(rootView: CardDetail(card: card, model: self.model).preferredColorScheme(.light))
+                    self.window.setContentSize(NSSize(width: 640, height: 720))
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 if let view = self.window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                     view.cacheDisplay(in: view.bounds, to: bitmap)

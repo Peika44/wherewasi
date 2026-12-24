@@ -34,10 +34,11 @@ def main():
                     '-framework', 'AppKit', '-framework', 'SwiftUI'], check=True)
     (resources / 'bridge.json').write_text(json.dumps({'python': sys.executable, 'source': str(ROOT)}))
     (resources / 'demo.json').write_bytes((ROOT / 'macos' / 'demo.json').read_bytes())
+    (resources / 'AppIcon.icns').write_bytes((ROOT / 'macos' / 'AppIcon.icns').read_bytes())
     with (app / 'Contents' / 'Info.plist').open('wb') as f:
         plistlib.dump({'CFBundleIdentifier': 'dev.wherewasi.inbox', 'CFBundleName': 'Wherewasi',
                       'CFBundleDisplayName': 'Wherewasi', 'CFBundleExecutable': 'Wherewasi',
-                      'CFBundlePackageType': 'APPL', 'CFBundleVersion': '1',
+                      'CFBundlePackageType': 'APPL', 'CFBundleIconFile': 'AppIcon', 'CFBundleVersion': '1',
                       'CFBundleShortVersionString': '0.1.0', 'LSMinimumSystemVersion': '13.0',
                       'NSHighResolutionCapable': True,
                       'NSAppleEventsUsageDescription': 'Only when you click Return to session, wherewasi selects the recorded terminal tab.'}, f)
