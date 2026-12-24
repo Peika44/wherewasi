@@ -125,3 +125,25 @@ test('a create that arrived clears only its own draft',async()=>{
  p.run("retries.set('c',{kind:'create',project:'B',agent:'codex',prompt:'x',requestId:'r'});settle()");
  assert.equal(p.get('prompt').value,'');
 });
+
+test('one request arriving says nothing about another whose result is unknown',async()=>{
+ const p=panel();
+ p.run("connected=true;lastOK=Date.now();sent=[];api=async(path,body)=>{sent.push(body);throw new Error('lost');}");
+ await p.run("send({kind:'send',task:'a',version:1,prompt:'x'})");
+ await p.run("send({kind:'send',task:'b',version:1,prompt:'y'})");
+ p.run('data.commands=[{id:sent[0].requestId}];settle()');
+ assert.match(p.get('error').textContent,/结果未知/);
+ p.run('data.commands=[{id:sent[1].requestId}];settle()');
+ assert.match(p.get('error').textContent,/已经收到/);
+});
+test('a created task leaves a draft written meanwhile for another project alone',async()=>{
+ for(const switched of [true,false]){
+  const p=panel();
+  p.run("opened=null;openDetail=id=>{opened=id;};let finish;send=()=>new Promise(r=>{finish=r;})");
+  p.get('create').open=true;p.get('project').value='A';p.get('agent').value='codex';p.get('prompt').value='x';
+  const pending=p.get('createForm').onsubmit({preventDefault(){}});
+  if(switched){p.get('project').value='B';p.get('prompt').value='检查首页';}
+  p.run("finish({task:'a'})");await pending;
+  assert.equal(p.get('prompt').value,switched?'检查首页':'');assert.equal(p.get('create').open,switched);
+ }
+});

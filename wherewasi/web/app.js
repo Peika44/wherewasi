@@ -53,12 +53,14 @@ function render(){
 }
 // The server lists a request whose answer we lost: it arrived, so its number and its draft are done with.
 const UNKNOWN='；结果未知，重试同一内容将使用原发送编号', ARRIVED='刚才的发送服务器已经收到，不需要重发';
+let unknown = null;  // the request the message on screen is about
+const createDraft=r=>$('prompt').value===r.prompt&&$('project').value===r.project&&$('agent').value===r.agent;
 function settle(){
  for(const [content,request] of retries){
   if(!data.commands.some(c=>c.id===request.requestId))continue;
   retries.delete(content);
-  if($('error').textContent.endsWith(UNKNOWN))error(ARRIVED);
-  if(request.kind==='create'){if($('prompt').value===request.prompt&&$('project').value===request.project&&$('agent').value===request.agent)$('prompt').value='';continue;}
+  if(unknown===content){unknown=null;if($('error').textContent.endsWith(UNKNOWN))error(ARRIVED);}
+  if(request.kind==='create'){if(createDraft(request))$('prompt').value='';continue;}
   const key=`false:${request.task}`;
   if(drafts.get(key)===request.prompt)drafts.delete(key);
   if(draftKey()===key&&$('followup').value===request.prompt)$('followup').value='';
@@ -99,7 +101,7 @@ async function send(body){
  retries.set(content,request);
  document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=true);
  try{const result=await api('/api/command',request);if(token!==key)return;retries.delete(content);await refresh();return token===key?result:undefined;}
- catch(e){if(token!==key)return;if(e.status)retries.delete(content);error(e.status?e.message:retries.has(content)?e.message+UNKNOWN:ARRIVED);}
+ catch(e){if(token!==key)return;if(e.status)retries.delete(content);const lost=!e.status&&retries.has(content);unknown=lost?content:null;error(e.status?e.message:lost?e.message+UNKNOWN:ARRIVED);}
  finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
 }
 // The key stays on this device (localStorage of this origin only) until it stops working or you lock.
@@ -130,7 +132,7 @@ $('makeProject').onclick=async()=>{const input=$('newProjectName');if(!input.rep
  $('makeProject').disabled=true;const key=token;
  try{const result=await api('/api/project',{name:input.value});const next=await api('/api/snapshot');if(token!==key)return;data=next;lastOK=Date.now();render();fillProjects(result.project);input.value='';$('newProject').hidden=true;$('projectError').textContent='';}
  catch(e){$('projectError').textContent=e.message;}finally{$('makeProject').disabled=false;}};  // the page's own error bar sits under the modal
-$('createForm').onsubmit=async e=>{e.preventDefault();const result=await send({kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value});if(result){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
+$('createForm').onsubmit=async e=>{e.preventDefault();const body={kind:'create',project:$('project').value,agent:$('agent').value,prompt:$('prompt').value};const result=await send(body);if(result&&(createDraft(body)||!$('prompt').value)){$('create').close();$('prompt').value='';openDetail(result.task,false);}};
 $('sendForm').onsubmit=async e=>{e.preventDefault();const task=data.tasks.find(t=>t.id===selected.id);const key=draftKey(), prompt=$('followup').value;const result=await send({kind:'send',task:task.id,version:task.version,prompt});if(result&&drafts.get(key)===prompt){drafts.delete(key);if(draftKey()===key)$('followup').value='';}};
 $('stop').onclick=async()=>{const task=data.tasks.find(t=>t.id===selected.id);if(!confirm('结束这个任务后将无法继续追加 prompt。只想收起详情，请点「返回任务列表」。确定结束？'))return;await send({kind:'stop',task:task.id,version:task.version});};
 for(const b of document.querySelectorAll('.close'))b.onclick=()=>b.closest('dialog').close();
