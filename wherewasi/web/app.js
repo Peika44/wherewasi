@@ -51,11 +51,22 @@ function render(){
  if(!data.watched.length)$('watched').append(node('p','暂无已有会话；运行已安装 hook 的 agent 后会显示在这里。','empty'));
  if(selected&&$('detail').open)updateDetail();
 }
+// The server lists a request whose answer we lost: it arrived, so its number and its draft are done with.
+function settle(){
+ for(const [content,request] of retries){
+  if(!data.commands.some(c=>c.id===request.requestId))continue;
+  retries.delete(content);
+  if(request.kind==='create'){if($('prompt').value===request.prompt)$('prompt').value='';continue;}
+  const key=`false:${request.task}`;
+  if(drafts.get(key)===request.prompt)drafts.delete(key);
+  if(draftKey()===key&&$('followup').value===request.prompt)$('followup').value='';
+ }
+}
 async function refresh(){
  if(!token)return;
  // Answers can overtake each other, or arrive after the page was locked: show only newer ones for this key.
  const key=token, turn=++asked, stale=()=>token!==key||turn<shown;
- try{const next=await api('/api/snapshot');if(stale())return;shown=turn;data=next;lastOK=Date.now();connected=true;$('connection').textContent=`已连接 · 刚刚同步 · 执行在服务所在电脑`;render();}
+ try{const next=await api('/api/snapshot');if(stale())return;shown=turn;data=next;settle();lastOK=Date.now();connected=true;$('connection').textContent=`已连接 · 刚刚同步 · 执行在服务所在电脑`;render();}
  catch(e){if(stale())return;connected=false;if(data)render();$('connection').textContent=`连接中断 · ${lastOK?'最后同步于 '+ago(lastOK/1000):'尚未同步'} · 暂停发送`; if(e.status===401)lock();}
 }
 function updateDetail(){

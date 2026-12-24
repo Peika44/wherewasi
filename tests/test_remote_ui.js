@@ -57,7 +57,7 @@ test('locking discards answers that arrive later, and older snapshots never repl
  const p=panel();
  p.run("render=()=>{};token='k';waiting=[];api=()=>new Promise(r=>waiting.push(r));");
  const first=p.run('refresh()'), second=p.run('refresh()');
- p.run("waiting[1]({tasks:['new']})");await second;
+ p.run("settle=()=>{};waiting[1]({tasks:['new']})");await second;
  p.run("waiting[0]({tasks:['old']})");await first;
  assert.equal(p.run('data.tasks[0]'),'new');
  const late=p.run('refresh()');p.run("lock();waiting[2]({tasks:['secret']})");await late;
@@ -92,4 +92,16 @@ test('a request with an unknown result keeps its number while other tasks are us
  await p.run("send({kind:'send',task:'a',version:5,prompt:'x'})");
  const ids=p.run('sent.map(b=>b.requestId)');
  assert.equal(ids[2],ids[0]);assert.notEqual(ids[1],ids[0]);assert.notEqual(ids[3],ids[0]);
+});
+
+test('a request seen on the server gives up its number and draft, so the same words can be sent again',async()=>{
+ const p=panel();
+ p.run("render=()=>{};token='k';connected=true;lastOK=Date.now();sent=[];lose=true;api=async(path,body)=>{if(!body)return {tasks:data.tasks,watched:[],commands:sent.map(b=>({id:b.requestId,task:b.task}))};sent.push(body);if(lose)throw new Error('lost');return {task:body.task};}");
+ p.run("openDetail('a',false)");p.get('followup').value='继续';p.get('followup').oninput();
+ await p.run("send({kind:'send',task:'a',version:1,prompt:'继续'})");
+ assert.equal(p.get('followup').value,'继续');
+ await p.run('refresh()');
+ assert.equal(p.get('followup').value,'');assert.equal(p.run("drafts.has('false:a')"),false);
+ await p.run("lose=false;send({kind:'send',task:'a',version:9,prompt:'继续'})");
+ const ids=p.run('sent.map(b=>b.requestId)');assert.equal(ids.length,2);assert.notEqual(ids[0],ids[1]);
 });

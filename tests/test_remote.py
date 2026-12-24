@@ -347,8 +347,9 @@ time.sleep(10)
     def leave_lingering(self, pgid):
         """A finished turn whose worker died while the agent's leftovers may still run."""
         tid = self.create()['task']; self.finish(tid)
+        reply = self.row(tid)['reply']
         with remote.db() as c:
-            c.execute('INSERT INTO lingering VALUES(?,?)', (tid, pgid))
+            c.execute('INSERT INTO leftovers VALUES(?,?,?)', (tid, pgid, reply))
         return tid
 
     def send(self, tid, prompt='继续'):
@@ -387,7 +388,13 @@ time.sleep(10)
         self.send_as_worker(tid)  # accepted, then the worker dies
         remote.worker(tid, lambda _: self.fail('must not start'))
         self.assertEqual(self.row(tid)['state'], 'uncertain')
-        self.assertTrue(self.row(tid)['reply'].endswith('继续'))
+        self.assertRegex(self.row(tid)['reply'], '(?s)继续.*上一轮的回复.*检查布局')
+
+    def test_database_of_an_earlier_build_still_works(self):
+        with remote.db() as c:
+            c.execute('CREATE TABLE lingering(task TEXT PRIMARY KEY)')
+        tid = self.create()['task']; self.finish(tid)
+        self.assertEqual(self.row(tid)['state'], 'idle')
 
     def test_stop_read_just_before_an_error_still_ends_the_group(self):
         tid = self.create()['task']
@@ -479,7 +486,7 @@ time.sleep(10)
     def test_lingering_mark_left_by_a_reboot_does_not_cost_a_prompt(self):
         tid = self.create()['task']; self.finish(tid)
         with remote.db() as c:
-            c.execute('INSERT INTO lingering VALUES(?,?)', (tid, self.dead_group()))
+            c.execute('INSERT INTO leftovers VALUES(?,?,?)', (tid, self.dead_group(), ''))
             c.execute('UPDATE tasks SET error=? WHERE id=?', (remote.LINGER_NOTE, tid))
         with patch.object(remote.subprocess, 'Popen') as popen:
             remote.dispatch()

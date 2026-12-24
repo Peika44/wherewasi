@@ -52,7 +52,8 @@ def db():
           version INTEGER DEFAULT 1, cancel INTEGER DEFAULT 0, updated REAL);
         CREATE TABLE IF NOT EXISTS activity(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
           started REAL, heartbeat REAL, event_at REAL, progress TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS lingering(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, pgid INTEGER);
+        CREATE TABLE IF NOT EXISTS leftovers(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+          pgid INTEGER, reply TEXT);
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, fingerprint TEXT, task TEXT REFERENCES tasks(id),
           kind TEXT, prompt TEXT, state TEXT, created REAL);
         ''')
@@ -188,7 +189,7 @@ def submit(data):
             if kind == 'send':
                 if task['state'] not in ('idle', 'needs_you', 'failed') or not task['session']:
                     raise Conflict('当前不能追加输入；请等待本轮结束，异常任务请先在本机检查')
-                if c.execute('SELECT 1 FROM lingering WHERE task=?', (tid,)).fetchone() and not supervised(task['project']):
+                if c.execute('SELECT 1 FROM leftovers WHERE task=?', (tid,)).fetchone() and not supervised(task['project']):
                     raise Conflict('上一轮留下的进程失去了监督，正在确认它是否结束；请几秒后再发')
                 c.execute('DELETE FROM activity WHERE task=?', (tid,))
                 c.execute("UPDATE tasks SET title=?,state='queued',reply='',error='',version=version+1,updated=? WHERE id=?",
@@ -196,7 +197,7 @@ def submit(data):
             else:
                 if task['state'] == 'uncertain':
                     raise Conflict('无法确认旧进程是否结束；请在本机确认后处理，避免重复执行')
-                pending = c.execute('SELECT 1 FROM lingering WHERE task=?', (tid,)).fetchone()
+                pending = c.execute('SELECT 1 FROM leftovers WHERE task=?', (tid,)).fetchone()
                 state = 'stopping' if pending or task['state'] in ('running', 'stopping') else 'stopped'
                 if state == 'stopped':
                     receipt_state = 'completed'
@@ -595,11 +596,16 @@ def group_alive(pgid):
 
 
 def keep_unsent(c, tid):
-    """A prompt that was accepted but never reached an agent: show it instead of losing it."""
+    """A prompt that was accepted but never reached an agent: show it instead of losing it, along with the
+    reply that accepting it cleared."""
     row = c.execute("SELECT prompt FROM commands WHERE task=? AND state='queued' AND prompt!='' ORDER BY created DESC LIMIT 1",
                     (tid,)).fetchone()
     if row:
-        c.execute('UPDATE tasks SET reply=? WHERE id=?', ('这条 prompt 没有执行，原文如下：\n\n' + row['prompt'], tid))
+        last = c.execute('SELECT reply FROM leftovers WHERE task=?', (tid,)).fetchone()
+        text = '这条 prompt 没有执行，原文如下：\n\n' + row['prompt']
+        if last and last['reply']:
+            text += '\n\n上一轮的回复：\n\n' + last['reply']
+        c.execute('UPDATE tasks SET reply=? WHERE id=?', (text, tid))
 
 
 ORPHAN_GRACE = 30  # seconds; Codex's own end-of-turn helper keeps the locks about 4s after each turn
@@ -716,10 +722,10 @@ def _worker(tid, argv_factory, project_lock):
             return
         with db() as c:
             task = task_row(c, tid)
-            left = c.execute('SELECT pgid FROM lingering WHERE task=?', (tid,)).fetchone()
+            left = c.execute('SELECT pgid FROM leftovers WHERE task=?', (tid,)).fetchone()
             alive = bool(left and left['pgid'] and group_alive(left['pgid']))
             if left and not alive:  # all of it is gone, after a reboot, say
-                c.execute('DELETE FROM lingering WHERE task=?', (tid,))
+                c.execute('DELETE FROM leftovers WHERE task=?', (tid,))
                 c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(task['error']), tid))
             if alive or task['state'] in ('running', 'stopping'):
                 keep_unsent(c, tid)
@@ -863,7 +869,7 @@ def _worker(tid, argv_factory, project_lock):
                 # A stop can land just as the agent exits by itself: what it started is still ours to end.
                 if not cancelled or lingering or ended_group or process is None:
                     if lingering:
-                        c.execute('INSERT OR REPLACE INTO lingering VALUES(?,?)', (tid, process.pid))
+                        c.execute('INSERT OR REPLACE INTO leftovers VALUES(?,?,?)', (tid, process.pid, reply))
                     card = heuristic_card(task['title'], [{'role': 'assistant', 'text': reply}])
                     if uncertain:
                         state = 'uncertain'
@@ -906,10 +912,11 @@ def linger(tid, process, readers):
             row = task_row(c, tid)
             # A stop or a prompt can land just as the agent exits by itself: end the rest of its group first.
             if ended_group or not (row['cancel'] or row['state'] == 'queued'):
-                c.execute('DELETE FROM lingering WHERE task=?', (tid,))
-                c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(row['error']), tid))
                 if not cleaned:
                     keep_unsent(c, tid)
+                c.execute('DELETE FROM leftovers WHERE task=?', (tid,))
+                c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(row['error']), tid))
+                if not cleaned:
                     c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
                               ('无法确认后台进程已退出，未启动下一轮；请在本机检查', time.time(), tid))
                     c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('queued','accepted')", (tid,))
@@ -924,7 +931,7 @@ def linger(tid, process, readers):
 def dispatch():
     with db() as c:
         rows = [tuple(r) for r in c.execute("""SELECT id,project FROM tasks WHERE state IN ('queued','running','stopping')
-            OR (state NOT IN ('uncertain','stopped') AND id IN (SELECT task FROM lingering))""")]
+            OR (state NOT IN ('uncertain','stopped') AND id IN (SELECT task FROM leftovers))""")]
     for tid, project in rows:
         if orphaned(tid, project):
             with db() as c:
@@ -951,7 +958,7 @@ def close_task(tid):
         if mine is None or project_lock is None or lock is None:
             raise Conflict('仍有进程持有任务或项目锁；请先在本机停止该进程')
         with db() as c:
-            c.execute('DELETE FROM lingering WHERE task=?', (tid,))
+            c.execute('DELETE FROM leftovers WHERE task=?', (tid,))
             c.execute("UPDATE tasks SET state='stopped',cancel=1,version=version+1,updated=? WHERE id=?", (time.time(), tid))
             c.execute("UPDATE commands SET state='cancelled',prompt='' WHERE task=? AND state IN ('queued','running','uncertain','accepted')", (tid,))
 
