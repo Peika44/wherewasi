@@ -879,7 +879,7 @@ class Tmux(Base):
     def test_outside_tmux_go_attaches(self):
         tmux = FakeTmux({"%7": "agents"})
         self.use(tmux, {})
-        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "last_user": "hi"})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
         out = io.StringIO()
         out.isatty = lambda: True
         with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(cli.os, "execvp") as execvp, \
@@ -894,7 +894,7 @@ class Tmux(Base):
         """A notification click runs `wwi go` with no tty: attaching is impossible, so select and raise."""
         tmux = FakeTmux({"%7": "agents"})
         self.use(tmux, {})
-        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "last_user": "hi"})
+        store.update_session("claude:t1", {**TMUX_SESS, "status": "idle", "status_since": time.time()})
         with mock.patch.object(cli.os, "execvp") as execvp, redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["go", "1"]), 0)
         self.assertFalse(execvp.called)
