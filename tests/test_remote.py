@@ -334,6 +334,97 @@ time.sleep(10)
     def stop(self, tid):
         return remote.submit(dict(kind='stop', task=tid, version=self.row(tid)['version'], requestId='s'*32))
 
+    def dead_group(self):
+        process = subprocess.Popen(['true'], start_new_session=True)
+        process.wait()
+        return process.pid
+
+    def live_group(self):
+        process = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        self.addCleanup(process.wait); self.addCleanup(process.kill)
+        return process.pid
+
+    def leave_lingering(self, pgid):
+        """A finished turn whose worker died while the agent's leftovers may still run."""
+        tid = self.create()['task']; self.finish(tid)
+        with remote.db() as c:
+            c.execute('INSERT INTO lingering VALUES(?,?)', (tid, pgid))
+        return tid
+
+    def send(self, tid, prompt='继续'):
+        return remote.submit(dict(kind='send', task=tid, version=self.row(tid)['version'], prompt=prompt, requestId='b'*32))
+
+    def test_prompt_as_the_lingering_agent_exits_still_ends_its_group(self):
+        tid = self.leave_lingering(1); self.send_as_worker(tid)
+        process = subprocess.Popen(['sh', '-c', 'sleep 30 >/dev/null 2>&1 &'], start_new_session=True)
+        process.wait()  # the agent itself is gone, its child is not
+        self.assertTrue(remote.group_alive(process.pid))
+        remote.linger(tid, process, ())
+        self.assertFalse(remote.group_alive(process.pid))
+        self.assertEqual(self.row(tid)['state'], 'queued')
+
+    def send_as_worker(self, tid):
+        with remote.task_lock(self.project, supervisor=True):
+            return self.send(tid)
+
+    def test_leftovers_without_the_lock_are_not_taken_for_gone(self):
+        for action in ('none', 'stop'):
+            with self.subTest(action):
+                tid = self.leave_lingering(self.live_group())
+                if action == 'stop':
+                    self.stop(tid)
+                remote.worker(tid, lambda _: self.fail('must not start'))
+                self.assertEqual(self.row(tid)['state'], 'uncertain')
+                remote.close_task(tid)
+                with remote.db() as c:
+                    c.execute('DELETE FROM commands')
+
+    def test_no_prompt_is_accepted_or_lost_without_a_supervisor(self):
+        tid = self.leave_lingering(self.live_group())
+        with self.assertRaises(remote.Conflict):
+            self.send(tid)
+        self.assertIn('检查布局', self.row(tid)['reply'])  # the last reply stays
+        self.send_as_worker(tid)  # accepted, then the worker dies
+        remote.worker(tid, lambda _: self.fail('must not start'))
+        self.assertEqual(self.row(tid)['state'], 'uncertain')
+        self.assertTrue(self.row(tid)['reply'].endswith('继续'))
+
+    def test_stop_read_just_before_an_error_still_ends_the_group(self):
+        tid = self.create()['task']
+        pidfile = self.path / 'pid'
+        code = ("import sys,subprocess,time\nsys.stdin.read()\n"
+                "p=subprocess.Popen(['sleep','30'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                f"open({str(pidfile)!r},'w').write(str(p.pid))\ntime.sleep(.5)")
+        real, group = remote.terminate_group, []
+
+        def fails_once(process):
+            group.append(process)
+            if len(group) == 1:
+                process.wait()  # the agent leaves on its own, then the check breaks
+                raise OSError('database is locked')
+            return real(process)
+        with patch.object(remote, 'terminate_group', fails_once):
+            thread = self.start(tid, code)
+            self.wait_for(lambda: pidfile.exists() and pidfile.read_text())
+            self.stop(tid); thread.join(8)
+        self.assertEqual(self.row(tid)['state'], 'stopped')
+        self.wait_for(lambda: self.gone(int(pidfile.read_text())), 3)
+
+    def test_concurrent_or_failing_limit_writes_do_not_cost_the_result(self):
+        errors = []
+
+        def write():
+            try:
+                for _ in range(50):
+                    remote.save_claude_limit({'status': 'allowed'})
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=write) for _ in range(4)]
+        [t.start() for t in threads]; [t.join() for t in threads]
+        self.assertEqual((errors, remote.claude_limit()['status'], list(remote.root().glob('*.tmp'))), ([], 'allowed', []))
+        with patch.object(remote.os, 'replace', side_effect=OSError):
+            remote.save_claude_limit({'status': 'allowed'})
+
     def test_stop_ends_what_an_already_finished_agent_started(self):
         tid = self.create()['task']
         pidfile = self.path / 'pid'
@@ -388,7 +479,7 @@ time.sleep(10)
     def test_lingering_mark_left_by_a_reboot_does_not_cost_a_prompt(self):
         tid = self.create()['task']; self.finish(tid)
         with remote.db() as c:
-            c.execute('INSERT INTO lingering VALUES(?)', (tid,))
+            c.execute('INSERT INTO lingering VALUES(?,?)', (tid, self.dead_group()))
             c.execute('UPDATE tasks SET error=? WHERE id=?', (remote.LINGER_NOTE, tid))
         with patch.object(remote.subprocess, 'Popen') as popen:
             remote.dispatch()

@@ -73,3 +73,23 @@ test('a stop during another request, or while disconnected, says so instead of v
  p.run('busy=false;connected=false');
  await p.run("send({kind:'stop'})");assert.match(p.get('error').textContent,/连接已中断/);
 });
+
+test('an unlock answered after locking does not reopen the workspace or keep the key',async()=>{
+ const p=panel();
+ p.run("render=()=>{};kept=[];localStorage.setItem=(k,v)=>kept.push(v);waiting=[];api=()=>new Promise((r,j)=>waiting.push([r,j]));");
+ const a=p.run("unlock('k')"), b=p.run("unlock('k')"), c=p.run("unlock('k')");
+ p.run("lock();waiting[0][0]({tasks:['secret']});waiting[1][0]({tasks:['secret']});waiting[2][1](new Error('late'))");
+ await Promise.all([a,b,c]);
+ assert.equal(p.run("JSON.stringify([kept,token,data])"),'[[],"",null]');
+ assert.equal(p.get('workspace').hidden,true);
+});
+test('a request with an unknown result keeps its number while other tasks are used',async()=>{
+ const p=panel();
+ p.run("connected=true;lastOK=Date.now();refresh=async()=>{};sent=[];lose=true;api=async(path,body)=>{sent.push(body);if(lose)throw new Error('lost');return {task:body.task};}");
+ await p.run("send({kind:'send',task:'a',version:1,prompt:'x'})");
+ await p.run("lose=false;send({kind:'send',task:'b',version:1,prompt:'y'})");
+ await p.run("send({kind:'send',task:'a',version:3,prompt:'x'})");
+ await p.run("send({kind:'send',task:'a',version:5,prompt:'x'})");
+ const ids=p.run('sent.map(b=>b.requestId)');
+ assert.equal(ids[2],ids[0]);assert.notEqual(ids[1],ids[0]);assert.notEqual(ids[3],ids[0]);
+});

@@ -52,7 +52,7 @@ def db():
           version INTEGER DEFAULT 1, cancel INTEGER DEFAULT 0, updated REAL);
         CREATE TABLE IF NOT EXISTS activity(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
           started REAL, heartbeat REAL, event_at REAL, progress TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS lingering(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS lingering(task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, pgid INTEGER);
         CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, fingerprint TEXT, task TEXT REFERENCES tasks(id),
           kind TEXT, prompt TEXT, state TEXT, created REAL);
         ''')
@@ -188,6 +188,8 @@ def submit(data):
             if kind == 'send':
                 if task['state'] not in ('idle', 'needs_you', 'failed') or not task['session']:
                     raise Conflict('当前不能追加输入；请等待本轮结束，异常任务请先在本机检查')
+                if c.execute('SELECT 1 FROM lingering WHERE task=?', (tid,)).fetchone() and not supervised(task['project']):
+                    raise Conflict('上一轮留下的进程失去了监督，正在确认它是否结束；请几秒后再发')
                 c.execute('DELETE FROM activity WHERE task=?', (tid,))
                 c.execute("UPDATE tasks SET title=?,state='queued',reply='',error='',version=version+1,updated=? WHERE id=?",
                           (trunc(prompt, 72), now, tid))
@@ -239,6 +241,18 @@ def agent_argv(task):
     return args
 
 
+def save_json(name, value):
+    """Workers of different projects may write the same file at once: each uses its own temporary file. Only
+    a number for display, so a failure is dropped rather than costing the turn its result."""
+    tmp = root() / f'{name}.{uuid.uuid4().hex}.tmp'
+    try:
+        tmp.write_text(json.dumps(value))
+        os.replace(tmp, root() / name)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 def save_claude_limit(info):
     """Claude reports its rate limit only while it runs (rate_limit_event): keep the latest, for the agent picker.
     Only these fields; nothing about the conversation."""
@@ -247,9 +261,7 @@ def save_claude_limit(info):
     keep = {k: info[k] for k in ('status', 'resetsAt', 'rateLimitType', 'utilization')
             if isinstance(info.get(k), (str, int, float)) and not isinstance(info.get(k), bool)}
     if keep:
-        tmp = root() / 'claude-limit.json.tmp'
-        tmp.write_text(json.dumps(dict(keep, at=time.time())))
-        os.replace(tmp, root() / 'claude-limit.json')
+        save_json('claude-limit.json', dict(keep, at=time.time()))
 
 
 def claude_limit():
@@ -264,9 +276,7 @@ def save_codex_block(message):
     """Codex refused a turn for its usage limit. Its logs then get no new numbers, so remember this instead:
     when it said it resets ("try again at …"), as it said it."""
     found = re.search(r'try again (?:at|in) ([^.]{3,60})', message, re.I)
-    tmp = root() / 'codex-block.json.tmp'
-    tmp.write_text(json.dumps({'until': found.group(1).strip() if found else '', 'at': time.time()}))
-    os.replace(tmp, root() / 'codex-block.json')
+    save_json('codex-block.json', {'until': found.group(1).strip() if found else '', 'at': time.time()})
 
 
 def codex_windows(limits, used='used_percent', minutes='window_minutes', resets='resets_at'):
@@ -571,6 +581,27 @@ def task_lock(tid, project=False, supervisor=False):
         yield f
 
 
+def supervised(project):
+    with task_lock(project, supervisor=True) as mine:
+        return mine is None
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):  # gone, only unreaped members left, or not ours
+        return False
+    return True
+
+
+def keep_unsent(c, tid):
+    """A prompt that was accepted but never reached an agent: show it instead of losing it."""
+    row = c.execute("SELECT prompt FROM commands WHERE task=? AND state='queued' AND prompt!='' ORDER BY created DESC LIMIT 1",
+                    (tid,)).fetchone()
+    if row:
+        c.execute('UPDATE tasks SET reply=? WHERE id=?', ('这条 prompt 没有执行，原文如下：\n\n' + row['prompt'], tid))
+
+
 ORPHAN_GRACE = 30  # seconds; Codex's own end-of-turn helper keeps the locks about 4s after each turn
 _orphans = {}  # task -> when its locks were first seen held with no worker
 
@@ -685,10 +716,13 @@ def _worker(tid, argv_factory, project_lock):
             return
         with db() as c:
             task = task_row(c, tid)
-            # The lock is free, so an agent recorded as lingering is gone too (a reboot, say).
-            c.execute('DELETE FROM lingering WHERE task=?', (tid,))
-            c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(task['error']), tid))
-            if task['state'] in ('running', 'stopping'):
+            left = c.execute('SELECT pgid FROM lingering WHERE task=?', (tid,)).fetchone()
+            alive = bool(left and left['pgid'] and group_alive(left['pgid']))
+            if left and not alive:  # all of it is gone, after a reboot, say
+                c.execute('DELETE FROM lingering WHERE task=?', (tid,))
+                c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(task['error']), tid))
+            if alive or task['state'] in ('running', 'stopping'):
+                keep_unsent(c, tid)
                 c.execute("UPDATE tasks SET state='uncertain',error='监督进程中断，未自动重发；请在本机检查',version=version+1 WHERE id=?", (tid,))
                 c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('running','accepted','queued')", (tid,))
                 return
@@ -707,6 +741,7 @@ def _worker(tid, argv_factory, project_lock):
         output_omitted = False
         process = None
         cancelled = False
+        ended_group = False
         uncertain = False
         lingering = False
         ended = threading.Event()
@@ -790,6 +825,7 @@ def _worker(tid, argv_factory, project_lock):
                         last_heartbeat = time.monotonic()
                 if cancelled:
                     uncertain = not terminate_group(process)
+                    ended_group = True
                     break
                 if ended.is_set():
                     # The turn is over but the agent waits on something it started (a dev server).
@@ -821,14 +857,13 @@ def _worker(tid, argv_factory, project_lock):
                 uncertain = not terminate_group(process)
             if process and readers:
                 uncertain = not finish_readers(readers, 2) or uncertain
-        ended_group = cancelled
         while True:
             with db() as c:
                 cancelled = cancelled or bool(task_row(c, tid)['cancel'])
                 # A stop can land just as the agent exits by itself: what it started is still ours to end.
                 if not cancelled or lingering or ended_group or process is None:
                     if lingering:
-                        c.execute('INSERT INTO lingering VALUES(?)', (tid,))
+                        c.execute('INSERT OR REPLACE INTO lingering VALUES(?,?)', (tid, process.pid))
                     card = heuristic_card(task['title'], [{'role': 'assistant', 'text': reply}])
                     if uncertain:
                         state = 'uncertain'
@@ -869,10 +904,12 @@ def linger(tid, process, readers):
         cleaned = finish_readers(readers, 2) and cleaned
         with db() as c:
             row = task_row(c, tid)
-            if not row['cancel'] or ended_group:
+            # A stop or a prompt can land just as the agent exits by itself: end the rest of its group first.
+            if ended_group or not (row['cancel'] or row['state'] == 'queued'):
                 c.execute('DELETE FROM lingering WHERE task=?', (tid,))
                 c.execute('UPDATE tasks SET error=? WHERE id=?', (without_linger_note(row['error']), tid))
                 if not cleaned:
+                    keep_unsent(c, tid)
                     c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
                               ('无法确认后台进程已退出，未启动下一轮；请在本机检查', time.time(), tid))
                     c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('queued','accepted')", (tid,))
@@ -891,6 +928,7 @@ def dispatch():
     for tid, project in rows:
         if orphaned(tid, project):
             with db() as c:
+                keep_unsent(c, tid)
                 c.execute("UPDATE tasks SET state='uncertain',error=?,version=version+1,updated=? WHERE id=?",
                           ('监督进程已中断，但仍有进程占用这个项目，未启动下一轮；请在本机结束它', time.time(), tid))
                 c.execute("UPDATE commands SET state='uncertain',prompt='' WHERE task=? AND state IN ('running','accepted','queued')", (tid,))

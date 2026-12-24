@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 let token = '', data = null, selected = null, filter = 'all', busy = false, lastOK = 0, connected = false, asked = 0, shown = 0;
 // Keep a request's ID across uncertain network failures; never silently replay.
-let retry = null;
+const retries = new Map();
+let locks = 0;
 const drafts = new Map();
 const draftKey = () => selected && `${selected.watched}:${selected.id}`;
 function saveDraft(){if(selected)drafts.set(draftKey(),$('followup').value);}
@@ -81,11 +82,11 @@ async function send(body){
  busy=true;error('');
  const key=token;
  const content=JSON.stringify({...body,version:undefined});
- const request=retry?.content===content?retry.request:{...body,requestId:crypto.randomUUID()};
- retry={content,request};
+ const request=retries.get(content)||{...body,requestId:crypto.randomUUID()};
+ retries.set(content,request);
  document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=true);
- try{const result=await api('/api/command',request);if(token!==key)return;retry=null;await refresh();return token===key?result:undefined;}
- catch(e){if(token!==key)return;if(e.status)retry=null;error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
+ try{const result=await api('/api/command',request);if(token!==key)return;retries.delete(content);await refresh();return token===key?result:undefined;}
+ catch(e){if(token!==key)return;if(e.status)retries.delete(content);error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
  finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
 }
 // The key stays on this device (localStorage of this origin only) until it stops working or you lock.
@@ -93,9 +94,9 @@ async function send(body){
 const SAVED='wwi-remote-token';
 const saved=()=>{try{return localStorage.getItem(SAVED)||'';}catch(e){return '';}};
 const remember=t=>{try{t?localStorage.setItem(SAVED,t):localStorage.removeItem(SAVED);}catch(e){}};
-async function unlock(t){token=t;try{data=await api('/api/snapshot');lastOK=Date.now();connected=true;remember(t);$('token').value='';$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;error('');render();await refresh();}catch(e){token='';if(e.status===401)remember('');error(e.status===401&&t===saved()?'保存的密钥已失效，请重新输入':e.message);}}
+async function unlock(t){const turn=locks;token=t;try{const next=await api('/api/snapshot');if(locks!==turn)return;data=next;lastOK=Date.now();connected=true;remember(t);$('token').value='';$('login').hidden=true;$('workspace').hidden=false;$('logout').hidden=false;error('');render();await refresh();}catch(e){if(locks!==turn)return;token='';if(e.status===401)remember('');error(e.status===401&&t===saved()?'保存的密钥已失效，请重新输入':e.message);}}
 $('loginForm').onsubmit=e=>{e.preventDefault();unlock($('token').value.trim());};
-function lock(){remember('');token='';data=null;connected=false;selected=null;retry=null;drafts.clear();$('followup').value='';$('prompt').value='';$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
+function lock(){remember('');token='';data=null;connected=false;selected=null;locks++;retries.clear();drafts.clear();$('followup').value='';$('prompt').value='';$('login').hidden=false;$('workspace').hidden=true;$('logout').hidden=true;document.querySelectorAll('dialog[open]').forEach(d=>d.close());$('cards').replaceChildren();$('watched').replaceChildren();}
 $('logout').onclick=lock;
 // What the agent last reported about its rate limit: the last known value, never a live reading.
 const clock=ts=>new Date(ts*1000).toLocaleString('zh-CN',{weekday:'short',hour:'2-digit',minute:'2-digit'});
