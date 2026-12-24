@@ -175,6 +175,11 @@ class AppSessions(unittest.TestCase):
         hooks.work("codex:" + TID, store.get_session("codex:" + TID)["turn"], False)
         self.assertEqual((store.get_session("codex:" + TID)["note"], desktop.snapshot()["cards"]), ("旧", []))
 
+    def test_note_on_a_misfiled_row_alone_survives_a_missing_rollout(self):
+        store.update_session("claude:" + TID, {"agent": "claude", "note": "旧"})
+        self.notify_turn("x", "y")
+        self.assertEqual({k: v.get("note") for k, v in store.load_sessions().items()}, {"codex:" + TID: "旧"})
+
     def test_stop_without_its_prompt_event_shows_the_new_turn(self):
         path = self.chat()
         with open(path, "a") as f:

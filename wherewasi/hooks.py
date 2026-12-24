@@ -352,7 +352,7 @@ def handle_codex(payload: dict) -> None:
     if not (rollout and os.path.isfile(rollout)):  # moved or deleted since: look again
         rollout = find_codex_rollout(tid)
     if ignored_codex_thread(rollout):
-        if current:
+        if current or (store.get_session(f"claude:{tid}") or {}).get("note"):  # a note outlives its rollout
             refile_codex(tid, current.get("app") or "", rollout or "")
             current = store.get_session(key) or {}
         if current and not (current.get("app") or current.get("note")):
