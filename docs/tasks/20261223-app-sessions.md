@@ -38,4 +38,5 @@
 
 ## 风险
 - `~/Library/Application Support/Claude/claude-code-sessions` 和两个 app 的链接格式都没有公开文档，可能随版本变。
+- 远程面板会列出本机收件箱里的所有会话，所以 ChatGPT app 的线程也会出现在那里（仅限能登录面板的人）。
 - 收件箱会多出 ChatGPT 的线程，可能比以前吵（空闲 24 小时后自动收起）。

@@ -6,6 +6,7 @@ import os
 import re
 import unicodedata
 from collections import deque
+from datetime import datetime
 
 MAX_RECENT_CHARS = 12000
 
@@ -152,7 +153,7 @@ def read_codex_rollout(path: str, keep: int = 40):
                 continue
             if role == "user":
                 text = strip_wrappers("\n".join(t for t in texts if not re.match(r"\s*</?image\b", t)))
-                if not text or text.startswith(("# AGENTS.md instructions", "<")):
+                if not text or text.startswith("# AGENTS.md instructions"):
                     continue
                 first_user = first_user or text
                 recent.append({"role": "user", "text": text})
@@ -161,6 +162,28 @@ def read_codex_rollout(path: str, keep: int = 40):
                 if text:
                     recent.append({"role": "assistant", "text": text})
     return first_user, cap_recent(list(recent))
+
+
+def codex_turn_ended(path: str, since: float) -> bool:
+    """Did the thread's latest turn finish or get cancelled after `since`? Codex runs no hook for a cancelled turn."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 64 * 1024))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        if '"event_msg"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+            kind = (entry.get("payload") or {}).get("type")
+            if kind in ("task_started", "turn_aborted", "task_complete"):
+                at = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+                return kind != "task_started" and at > since
+        except (ValueError, KeyError, AttributeError, TypeError):
+            continue
+    return False
 
 
 def cap_recent(recent, limit: int = MAX_RECENT_CHARS):

@@ -285,7 +285,7 @@ def _activate_app(program: str) -> bool:
 
 APPS = {"chatgpt": ("ChatGPT", "com.openai.codex"), "claude": ("Claude", "com.anthropic.claudefordesktop")}
 _ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-_LOCAL_ID = re.compile(r"local_[0-9a-fA-F-]{36}")
+_LOCAL_ID = re.compile("local_" + _ID.pattern)
 
 
 def _claude_app_session(sid: str) -> str:

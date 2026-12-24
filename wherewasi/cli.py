@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__, focus, hooks, i18n, install, store, semantics
-from .text import display_width, fit, has_cjk, strip_wrappers, trunc, wrap
+from .text import codex_turn_ended, display_width, fit, has_cjk, strip_wrappers, trunc, wrap
 
 ORDER = {"needs_you": 0, "idle": 1, "working": 2, "ended": 4}
 LABEL = semantics.LABEL
@@ -118,6 +118,8 @@ def live_status(sess: dict, gone=frozenset()) -> str:
     if sess.get("key") in gone:
         return "ended"
     since = sess.get("status_since") or 0
+    if status == "working" and sess.get("hooked") and codex_turn_ended(sess.get("rollout_path") or "", since):
+        return "idle"
     watch = None
     if sess.get("agent") == "codex" and not sess.get("hooked"):  # hooks say when a turn starts
         watch = sess.get("rollout_path")

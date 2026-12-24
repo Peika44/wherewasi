@@ -13,6 +13,7 @@ struct SessionCard: Codable, Identifiable {
     var agentLabel: String? = nil
     var messages: [Message]? = nil
     var origin: String { agentLabel ?? agent }
+    var unanswered: Bool { messages?.last?.role == "user" }
     /// The button's words: which app opens, or just "the session" for a terminal.
     var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
 }
@@ -125,7 +126,7 @@ func verdict(_ card: SessionCard) -> (title: String, symbol: String) {
     switch card.status {
     case "working": return ("正在处理，不用管它", "circle.dotted")
     case "ended": return ("会话已结束", "checkmark.circle")
-    default: return ("它回复了，没发现需要你做的事", "checkmark.circle")
+    default: return card.unanswered ? ("这一轮没有回复，可能中途停了", "pause.circle") : ("它回复了，没发现需要你做的事", "checkmark.circle")
     }
 }
 
@@ -203,6 +204,7 @@ struct CardDetail: View {
     @ObservedObject var model: InboxModel
     @State private var technical = false
     @State private var earlier = false
+    @State private var fullPrompt = false
     /// Where the latest exchange starts: your last message.
     private var split: Int { card.messages?.lastIndex { $0.role == "user" } ?? 0 }
     private var tint: Color { statusTint(card.status) }
@@ -266,20 +268,24 @@ struct CardDetail: View {
                     VStack(alignment: .leading, spacing: 14) { ForEach(0..<split, id: \.self) { bubble(all[$0]) } }.padding(.top, 12)
                 }.font(.system(size: 12)).foregroundColor(muted)
             }
-            ForEach(split..<all.count, id: \.self) { bubble(all[$0]) }
-            if card.status == "working", all.last?.role == "user" {
+            ForEach(split..<all.count, id: \.self) { bubble(all[$0], short: !fullPrompt) }
+            if card.status == "working", card.unanswered {
                 Label("正在写回复…", systemImage: "ellipsis").font(.system(size: 12)).foregroundColor(muted)
-            } else if all.last?.role == "user" {
-                Text("还没有保存到回复，打开原会话查看。").font(.system(size: 12)).foregroundColor(muted)
+            } else if card.unanswered {
+                Text("没有保存到这一轮的回复，打开原会话查看。").font(.system(size: 12)).foregroundColor(muted)
             }
         }
     }
-    func bubble(_ message: Message) -> some View {
+    /// short: keep a long prompt of yours from pushing the reply off the first screen.
+    func bubble(_ message: Message, short: Bool = false) -> some View {
         let mine = message.role == "user"
+        let long = message.text.count > 220 || message.text.filter { $0 == "\n" }.count > 5
         return VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
             Text(mine ? "你" : card.origin).font(.system(size: 11, weight: .semibold)).foregroundColor(muted)
             VStack(alignment: .leading, spacing: 8) {
                 Text(mine ? AttributedString(message.text) : markdown(message.text)).font(.system(size: 13)).foregroundColor(ink).lineSpacing(4).textSelection(.enabled)
+                    .lineLimit(mine && long && short ? 5 : nil)
+                if mine && long && short { Button("展开全文") { fullPrompt = true }.buttonStyle(.link).font(.system(size: 11)) }
                 if message.text.contains("\n…\n") { Text("中间省略了一段，完整内容在原会话里。").font(.system(size: 11)).foregroundColor(muted) }
             }.padding(13).background(mine ? statusTint("working").opacity(0.13) : Color.white).cornerRadius(11)
         }.frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading).padding(mine ? .leading : .trailing, mine ? 70 : 20)

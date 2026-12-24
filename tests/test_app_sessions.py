@@ -92,6 +92,72 @@ class AppSessions(unittest.TestCase):
         self.assertEqual(list(store.load_sessions()), ["codex:" + TID])
         self.assertEqual(store.get_session("codex:" + TID)["note"], "问 Leo")
 
+    def test_conflicting_notes_are_both_kept(self):
+        store.update_session("claude:" + TID, {"agent": "claude", "note": "旧", "note_at": 5})
+        store.update_session("codex:" + TID, {"agent": "codex", "note": "新", "note_at": 9})
+        self.chat()
+        s = store.get_session("codex:" + TID)
+        self.assertEqual((s["note"], s["note_at"]), ("新\n旧", 9))
+
+    def test_unreadable_rollout_never_reaches_the_model_or_notifies(self):
+        path = self.chat()
+        Path(path).write_text("{broken")
+        store.update_session("codex:" + TID, {"status": "working"})  # so notify handles the turn
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p",
+                            "input-messages": ["又一轮"], "last-assistant-message": "好"})
+        self.assertEqual(store.get_session("codex:" + TID)["app"], "chatgpt")
+        self.for_session.assert_not_called()
+        self.summarize.assert_not_called()
+
+    def test_unknown_origin_is_not_sent_to_the_model(self):
+        path = self.rollout()
+        Path(path).write_text("{broken")
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p",
+                            "input-messages": ["hi"], "last-assistant-message": "ok"})
+        self.for_session.assert_called()  # better one notification too many
+        self.summarize.assert_not_called()
+
+    def test_clear_ends_a_chatgpt_thread(self):
+        path = self.chat()
+        self.hook("SessionEnd", path=path, reason="clear")
+        self.assertEqual(store.get_session("codex:" + TID)["status"], "ended")
+
+    def test_cancelled_turn_is_not_running_forever(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="再来")
+        def event(kind, at):
+            with open(path, "a") as f:
+                f.write(json.dumps({"timestamp": at, "type": "event_msg", "payload": {"type": kind}}) + "\n")
+        event("task_complete", "2020-01-01T00:00:00.000Z")  # an earlier turn's end says nothing about this one
+        self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
+        event("turn_aborted", "2099-01-01T00:00:00.000Z")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["status"], card["messages"][-1]), ("idle", {"role": "user", "text": "再来"}))
+        event("task_started", "2099-01-01T00:01:00.000Z")
+        self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
+
+    def test_terminal_subagent_does_not_notify(self):
+        self.rollout(originator="codex-tui", source={"subagent": "review"})
+        hooks.handle_codex({"type": "agent-turn-complete", "thread-id": TID, "cwd": "/p", "input-messages": ["x"]})
+        self.assertEqual(store.load_sessions(), {})
+        self.for_session.assert_not_called()
+
+    def test_same_question_twice_shows_the_new_turn(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="改完剩下的")
+        self.assertEqual([m["role"] for m in desktop.snapshot()["cards"][0]["messages"]], ["user", "assistant", "user"])
+
+    def test_missing_reply_is_not_replaced_by_an_earlier_one(self):
+        path = self.chat()
+        self.hook("UserPromptSubmit", path=path, prompt="<div> 为什么不居中？")
+        self.hook("Stop", path=path)  # the rollout never got this turn
+        self.assertEqual(desktop.snapshot()["cards"][0]["messages"][-1], {"role": "user", "text": "<div> 为什么不居中？"})
+        with open(path, "a") as f:
+            for m in (message("user", "<div> 为什么不居中？"), message("assistant", "加 margin")):
+                f.write(json.dumps(m, ensure_ascii=False) + "\n")
+        self.hook("Stop", path=path)
+        self.assertEqual([m["text"] for m in desktop.snapshot()["cards"][0]["messages"][-2:]], ["<div> 为什么不居中？", "加 margin"])
+
     def test_ideas_work_in_the_chatgpt_app(self):
         out = self.hook("UserPromptSubmit", path=self.rollout(), prompt="++ 想法")
         self.assertEqual(json.loads(out)["decision"], "block")

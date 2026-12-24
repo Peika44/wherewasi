@@ -37,7 +37,7 @@ def agent_label(sess):
     return AGENT_LABELS.get(sess.get('agent'), sess.get('agent') or '?')
 
 
-def messages(sess, state):
+def messages(sess):
     """The saved conversation as turns: what you said, then the agent's last reply to it. Oldest first."""
     turns = []
     for m in sess.get('recent') or []:
@@ -49,8 +49,9 @@ def messages(sess, state):
         turns.append(dict(role=m['role'], text=text))
     asked = strip_wrappers(sess.get('last_user'))
     said = next((t['text'] for t in reversed(turns) if t['role'] == 'user'), '')
-    if asked and (state == 'working' or not turns) and trunc(said, 300) != asked:
-        turns.append(dict(role='user', text=asked))  # the running turn isn't in the saved conversation yet
+    saved = sess.get('card_turn') == sess.get('turn')  # the saved conversation includes the latest turn
+    if asked and not saved and (sess.get('status') == 'working' or trunc(said, 300) != asked):
+        turns.append(dict(role='user', text=asked))
     return turns
 
 
@@ -69,7 +70,7 @@ def snapshot(show_all=False):
                           action=view['decide'], hasAction=view['has_action'], options=view['options'],
                           cwd=view['cwd'], source=view['source'], note=view['note'],
                           auxiliary=semantics.auxiliary_reason(sess),
-                          agentLabel=agent_label(sess), messages=messages(sess, state),
+                          agentLabel=agent_label(sess), messages=messages(sess),
                           canReturn=can_return, returnReason=return_reason))
     return dict(cards=cards, hidden=hidden)
 
