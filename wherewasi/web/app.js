@@ -52,11 +52,13 @@ function render(){
  if(selected&&$('detail').open)updateDetail();
 }
 // The server lists a request whose answer we lost: it arrived, so its number and its draft are done with.
+const UNKNOWN='；结果未知，重试同一内容将使用原发送编号', ARRIVED='刚才的发送服务器已经收到，不需要重发';
 function settle(){
  for(const [content,request] of retries){
   if(!data.commands.some(c=>c.id===request.requestId))continue;
   retries.delete(content);
-  if(request.kind==='create'){if($('prompt').value===request.prompt)$('prompt').value='';continue;}
+  if($('error').textContent.endsWith(UNKNOWN))error(ARRIVED);
+  if(request.kind==='create'){if($('prompt').value===request.prompt&&$('project').value===request.project&&$('agent').value===request.agent)$('prompt').value='';continue;}
   const key=`false:${request.task}`;
   if(drafts.get(key)===request.prompt)drafts.delete(key);
   if(draftKey()===key&&$('followup').value===request.prompt)$('followup').value='';
@@ -97,7 +99,7 @@ async function send(body){
  retries.set(content,request);
  document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=true);
  try{const result=await api('/api/command',request);if(token!==key)return;retries.delete(content);await refresh();return token===key?result:undefined;}
- catch(e){if(token!==key)return;if(e.status)retries.delete(content);error(e.message+(e.status?'':'；结果未知，重试同一内容将使用原发送编号'));}
+ catch(e){if(token!==key)return;if(e.status)retries.delete(content);error(e.status?e.message:retries.has(content)?e.message+UNKNOWN:ARRIVED);}
  finally{busy=false;document.querySelectorAll('button[type=submit]').forEach(b=>b.disabled=false);}
 }
 // The key stays on this device (localStorage of this origin only) until it stops working or you lock.

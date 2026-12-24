@@ -105,3 +105,23 @@ test('a request seen on the server gives up its number and draft, so the same wo
  await p.run("lose=false;send({kind:'send',task:'a',version:9,prompt:'继续'})");
  const ids=p.run('sent.map(b=>b.requestId)');assert.equal(ids.length,2);assert.notEqual(ids[0],ids[1]);
 });
+
+test('a lost answer never advises resending what the server already has',async()=>{
+ const setup="render=()=>{};token='k';connected=true;lastOK=Date.now();seen=[];fail=null;api=(path,body)=>{if(!body)return Promise.resolve({tasks:data.tasks,watched:[],commands:seen.map(id=>({id}))});last=body;return new Promise((r,j)=>{fail=()=>j(new Error('lost'));});};";
+ for(const seenFirst of [true,false]){
+  const p=panel();p.run(setup);
+  const sent=p.run("send({kind:'send',task:'a',version:1,prompt:'x'})");
+  if(!seenFirst){p.run('fail()');await sent;assert.match(p.get('error').textContent,/结果未知/);}
+  p.run('seen=[last.requestId]');await p.run('refresh()');
+  if(seenFirst){p.run('fail()');await sent;}
+  assert.match(p.get('error').textContent,/已经收到/);assert.doesNotMatch(p.get('error').textContent,/重试/);
+ }
+});
+test('a create that arrived clears only its own draft',async()=>{
+ const p=panel();
+ p.run("retries.set('c',{kind:'create',project:'A',agent:'codex',prompt:'x',requestId:'r'});data.commands=[{id:'r'}]");
+ p.get('prompt').value='x';p.get('project').value='B';p.get('agent').value='codex';
+ p.run('settle()');assert.equal(p.get('prompt').value,'x');
+ p.run("retries.set('c',{kind:'create',project:'B',agent:'codex',prompt:'x',requestId:'r'});settle()");
+ assert.equal(p.get('prompt').value,'');
+});
