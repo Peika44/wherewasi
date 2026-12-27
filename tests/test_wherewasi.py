@@ -2,6 +2,8 @@ import base64
 import io
 import json
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -178,6 +180,45 @@ class Install(Base):
         install.uninstall_claude()
         self.assertEqual(json.loads(p.read_text()),
                          {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "afplay x"}]}]}})
+
+    def test_hooks_never_run_the_projects_own_files(self):
+        project = Path(self.tmp.name) / "project"
+        (project / "wherewasi").mkdir(parents=True)
+        for name in ("json.py", "typing.py", "wherewasi/__init__.py"):
+            (project / name).write_text("open('ran', 'w')")
+        payload = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "safe", "cwd": str(project), "prompt": "hi"})
+        env = {**os.environ, "WWI_INTERNAL": ""}
+        done = subprocess.run(shlex.join(install.hook_command("claude")), shell=True, input=payload, text=True,
+                              capture_output=True, cwd=project, env=env, timeout=30)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertEqual(store.get_session("claude:safe")["last_user"], "hi")
+        self.assertFalse((project / "ran").exists())
+
+    def test_older_hooks_are_upgraded_in_place(self):
+        old, mine = "/py -m wherewasi hook claude", {"type": "command", "command": "echo wherewasi"}
+        table = {"Stop": [{"hooks": [{"type": "command", "command": old}, mine]}]}
+        p = install.claude_settings_path()
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"hooks": table}))
+        self.assertIn("made 1 older", install.install_claude())
+        new = shlex.join(install.hook_command("claude"))
+        self.assertEqual(json.loads(p.read_text())["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": new}, mine]}])
+        self.assertTrue(install.install_claude().startswith("="))
+
+        c = install.codex_config_path()
+        c.parent.mkdir(parents=True)
+        nested = json.dumps(["/py", "-m", "wherewasi", "hook", "codex", "--chain", "/a b", "x"]).replace("/", "\\/")
+        c.write_text("notify = " + json.dumps(["/tool", "turn-ended", "--previous-notify", nested]) + "\n\n[tui]\nx = 1\n")
+        c.with_name("hooks.json").write_text(json.dumps({"hooks": table}))
+        self.assertIn("/hooks", install.install_codex())
+        line, rest = c.read_text().split("\n", 1)
+        argv = json.loads(line[len("notify = "):])
+        self.assertEqual(argv[:3], ["/tool", "turn-ended", "--previous-notify"])
+        self.assertEqual(json.loads(argv[3]), install.hook_command("codex") + ["--chain", "/a b", "x"])
+        self.assertEqual(rest, "\n[tui]\nx = 1\n")
+        self.assertEqual(json.loads(c.with_name("hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["command"], new)
+        self.assertTrue(install.install_codex().startswith("="))
+        self.assertNotIn("\n", install.install_codex())
 
     def test_codex_fresh_install_goes_above_tables(self):
         p = install.codex_config_path()

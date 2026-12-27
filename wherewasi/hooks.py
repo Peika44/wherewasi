@@ -16,7 +16,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import focus, notify, store, semantics
+from . import focus, notify, self_command, store, semantics
 from .summarize import summarize
 from .text import cap_recent, heuristic_card, read_claude_transcript, read_codex_rollout, strip_wrappers, trunc
 
@@ -76,7 +76,7 @@ def spawn_worker(key: str, turn: int, do_notify: bool) -> None:
     if _sync():
         work(key, turn, do_notify, delay=0)
         return
-    args = [sys.executable, "-m", "wherewasi", "_work", key, str(turn)]
+    args = self_command("_work", key, str(turn))
     if do_notify:
         args.append("--notify")
     subprocess.Popen(

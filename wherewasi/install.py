@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import self_command
+
 MARK = "wherewasi"
 CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd")
 
@@ -30,7 +32,42 @@ def _backup(p: Path) -> None:
 
 
 def hook_command(agent: str) -> list:
-    return [sys.executable, "-m", MARK, "hook", agent]
+    return self_command("hook", agent)
+
+
+def _upgrade(argv, agent: str):
+    """argv with a hook of the old form, `python -m wherewasi hook AGENT`, replaced: that one imports from the
+    project folder. Also inside another tool's argument that holds a command as JSON (--previous-notify)."""
+    old = ["-m", MARK, "hook", agent]
+    out, i = list(argv), 1
+    while i < len(out):
+        if out[i:i + 4] == old:
+            out[i - 1:i + 4] = hook_command(agent)
+        i += 1
+    for i, arg in enumerate(out):
+        if isinstance(arg, str) and arg.startswith("[") and MARK in arg:
+            try:
+                inner = json.loads(arg)
+            except ValueError:
+                continue
+            if isinstance(inner, list) and _upgrade(inner, agent) != inner:
+                out[i] = json.dumps(_upgrade(inner, agent), ensure_ascii=False)
+    return out
+
+
+def _upgrade_hooks(hooks) -> int:
+    """The same for the shell commands of a Claude Code style hooks table. How many changed."""
+    changed = 0
+    for groups in hooks.values() if isinstance(hooks, dict) else ():
+        for h in (h for g in groups for h in g.get("hooks", [])):
+            try:
+                argv = shlex.split(h.get("command", ""))
+            except ValueError:
+                continue
+            if argv[1:] == ["-m", MARK, "hook", "claude"]:
+                h["command"] = shlex.join(hook_command("claude"))
+                changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- Claude Code
@@ -44,7 +81,8 @@ def install_claude() -> str:
         except json.JSONDecodeError as e:
             return f"! {p} is not valid JSON ({e}); not touching it"
     hooks = data.setdefault("hooks", {})
-    cmd = " ".join(shlex.quote(a) for a in hook_command("claude"))
+    cmd = shlex.join(hook_command("claude"))
+    upgraded = _upgrade_hooks(hooks)
     added = []
     for event in CLAUDE_EVENTS:
         groups = hooks.setdefault(event, [])
@@ -55,12 +93,14 @@ def install_claude() -> str:
             group = {"matcher": "", **group}
         groups.append(group)
         added.append(event)
-    if not added:
+    if not added and not upgraded:
         return f"= Claude Code: already installed in {p}"
     p.parent.mkdir(parents=True, exist_ok=True)
     _backup(p)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
-    return f"+ Claude Code: added {', '.join(added)} hooks to {p}"
+    done = [f"added {', '.join(added)} hooks"] if added else []
+    done += [f"made {upgraded} older hooks safe in untrusted folders"] if upgraded else []
+    return f"+ Claude Code: {', '.join(done)} in {p}"
 
 
 def uninstall_claude() -> str:
@@ -106,6 +146,22 @@ def _top_level_end(lines) -> int:
     return len(lines)
 
 
+def _upgrade_codex_hooks() -> str:
+    """Codex may have copied Claude Code's hooks into its own hooks.json. It runs only the commands you approved,
+    so a changed one waits for you."""
+    p = codex_config_path().with_name("hooks.json")
+    try:
+        data = json.loads(p.read_text("utf-8"))
+        changed = _upgrade_hooks(data.get("hooks"))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ""
+    if not changed:
+        return ""
+    _backup(p)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return f"\n! Codex: updated {changed} hooks in {p}. Open `codex`, run /hooks and approve them: until then they don't run"
+
+
 def install_codex() -> str:
     p = codex_config_path()
     text = p.read_text("utf-8") if p.exists() else ""
@@ -114,9 +170,19 @@ def install_codex() -> str:
     ours = hook_command("codex")
     for i in range(top):
         if re.match(r"^\s*notify\s*=", lines[i]):
-            if MARK in lines[i]:
-                return f"= Codex: already installed in {p}"
             m = _NOTIFY_LINE.match(lines[i])
+            if MARK in lines[i]:
+                try:
+                    old = json.loads(m.group(1)) if m else []
+                except ValueError:
+                    old = []
+                new = _upgrade(old, "codex")
+                if new == old:
+                    return f"= Codex: already installed in {p}" + _upgrade_codex_hooks()
+                _backup(p)
+                lines[i] = f"notify = {_toml_array(new)}" + (f"  {m.group(2)}" if m.group(2) else "")
+                p.write_text("\n".join(lines) + "\n", "utf-8")
+                return f"+ Codex: made the older notify safe in untrusted folders in {p}" + _upgrade_codex_hooks()
             try:
                 old = json.loads(m.group(1)) if m else None
             except Exception:
@@ -189,7 +255,7 @@ def _applescript_str(s: str) -> str:
 
 
 def handler_command() -> list:
-    return [sys.executable, "-m", MARK, "_open"]
+    return self_command("_open")
 
 
 def install_links() -> str:
