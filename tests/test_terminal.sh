@@ -5,7 +5,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/项目 ' one" build
 for name in claude codex; do
-    printf '#!/bin/sh\necho MOCK-%s\nread -r value\necho "GOT:$value"\n' "$(echo "$name" | tr a-z A-Z)" > "$tmp/$name"
+    printf '#!/bin/sh\necho MOCK-%s\necho "ARGS:$*:"\nread -r value\necho "GOT:$value"\n' "$(echo "$name" | tr a-z A-Z)" > "$tmp/$name"
     chmod +x "$tmp/$name"
 done
 printf '%s\n' 'export PATH="$HOME:/usr/bin:/bin"' > "$tmp/.zshrc"

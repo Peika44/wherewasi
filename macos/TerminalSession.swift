@@ -10,7 +10,7 @@ enum TerminalTool: String, CaseIterable, Identifiable {
     var arguments: [String] {
         switch self {
         case .shell: return ["/bin/zsh", "-il"]
-        case .claude: return ["/bin/zsh", "-ilc", "exec claude"]
+        case .claude: return ["/bin/zsh", "-ilc", "[[ -n $WWI_CLAUDE_SETTINGS ]] && exec claude --settings \"$WWI_CLAUDE_SETTINGS\"; exec claude"]
         case .codex: return ["/bin/zsh", "-ilc", "exec codex"]
         }
     }
@@ -38,6 +38,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, WKNavigat
     let folder: URL
     let tool: TerminalTool
     let page: URL
+    private let claudeSettings: String
     let view: WKWebView
     @Published private(set) var status = "正在启动…"
     @Published private(set) var ended = false
@@ -49,7 +50,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, WKNavigat
     private var started = false
     private var lastSize = (0, 0)
 
-    init(tool: TerminalTool, folder: URL, page: URL) {
+    init(tool: TerminalTool, folder: URL, page: URL, claudeSettings: String = "") {
+        self.claudeSettings = claudeSettings
         self.tool = tool
         self.folder = folder
         self.page = page
@@ -107,6 +109,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, WKNavigat
         env["TERM"] = "xterm-256color"
         env["TERM_PROGRAM"] = "Wherewasi"
         env["WWI_TERMINAL_ID"] = id.uuidString
+        env["WWI_CLAUDE_SETTINGS"] = tool == .claude && !claudeSettings.isEmpty ? claudeSettings : nil
         env["COLORTERM"] = "truecolor"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         env["PWD"] = folder.path

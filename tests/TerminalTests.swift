@@ -44,14 +44,20 @@ struct TerminalTests {
         try await input(shell, "echo after''interrupt\r")
         try await output(shell, "afterinterrupt")
         for tool in [TerminalTool.claude, .codex] {
-            let tab = TerminalSession(tool: tool, folder: folder, page: page)
+            let settings = "{\"a\":\"it's $HOME; 'x'\"}"  // reaches Claude as one argument, never as shell text
+            let tab = TerminalSession(tool: tool, folder: folder, page: page, claudeSettings: settings)
             defer { tab.stop() }
             window.contentView = tab.view
+            try await output(tab, tool == .codex ? "ARGS::" : "ARGS:--settings \(settings):")
             try await output(tab, tool == .codex ? "MOCK-CODEX" : "MOCK-CLAUDE")
             try await input(tab, "hello\r")
             try await output(tab, "GOT:hello")
             try await wait(tab, "true", exitExpected: true)
         }
+        let plain = TerminalSession(tool: .claude, folder: folder, page: page)
+        defer { plain.stop() }
+        window.contentView = plain.view
+        try await output(plain, "ARGS::")
         window.contentView = shell.view
         try await output(shell, "测试-终端")
         try await input(shell, "exit\r")

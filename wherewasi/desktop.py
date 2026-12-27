@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-from . import cli, focus, semantics, store, local_reply
+from . import cli, focus, limits, semantics, store, local_reply
 from .text import strip_wrappers, trunc
 
 
@@ -81,6 +81,14 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ['snapshot']:
         result = snapshot('--all' in args)
+    elif args[:1] == ['limits']:
+        result = limits.snapshot(live='--cached' not in args)
+    elif args == ['claude-status']:  # Claude Code's status line command: prints nothing, so no line is shown
+        try:
+            limits.save_claude(json.load(sys.stdin))
+        except (ValueError, OSError):
+            pass
+        return
     elif args == ['reply']:
         try:
             request = json.load(sys.stdin)

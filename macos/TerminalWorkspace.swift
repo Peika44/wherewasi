@@ -1,6 +1,21 @@
 import SwiftUI
 import WebKit
 
+struct AgentLimit: Codable, Equatable { let text: String; let low: Bool }
+struct AgentLimits: Codable, Equatable {
+    let claude, codex: AgentLimit
+    let claudeSettings: String
+    func of(_ tool: TerminalTool) -> AgentLimit? { tool == .claude ? claude : tool == .codex ? codex : nil }
+}
+
+private struct LimitText: View {
+    let limit: AgentLimit
+    var stacked = false  // one window per line
+    var body: some View {
+        Text(stacked ? limit.text.replacingOccurrences(of: " · 本周", with: "\n本周") : limit.text).foregroundColor(limit.low ? statusTint("needs_you") : muted).help("剩余额度：" + limit.text)
+    }
+}
+
 @MainActor
 final class TerminalWorkspace: ObservableObject {
     @Published var tabs: [TerminalSession] = []
@@ -8,7 +23,20 @@ final class TerminalWorkspace: ObservableObject {
     @Published var recent = UserDefaults.standard.stringArray(forKey: "terminalFolders") ?? []
     @Published var folder = UserDefaults.standard.string(forKey: "terminalFolders.last") ?? NSHomeDirectory()
     @Published var error = ""
+    @Published var limits: AgentLimits?
     var current: TerminalSession? { tabs.first { $0.id == selected } }
+
+    // Runs while the terminal page is open. A failed read keeps the last numbers.
+    func watchLimits(_ model: InboxModel) async {
+        var args = ["limits", "--cached"]
+        while !Task.isCancelled {
+            let request = args
+            let found = await Task.detached { try? JSONDecoder().decode(AgentLimits.self, from: model.bridge(request)) }.value
+            if let found, found != limits { limits = found }
+            if args.count == 1 { try? await Task.sleep(nanoseconds: 60_000_000_000) }
+            args = ["limits"]
+        }
+    }
 
     func selectFolder(_ path: String) {
         folder = path
@@ -38,7 +66,8 @@ final class TerminalWorkspace: ObservableObject {
         error = ""
         recent = Array(([folder] + recent.filter { $0 != folder }).prefix(10))
         UserDefaults.standard.set(recent, forKey: "terminalFolders")
-        let tab = TerminalSession(tool: tool, folder: URL(fileURLWithPath: folder), page: page)
+        let tab = TerminalSession(tool: tool, folder: URL(fileURLWithPath: folder), page: page,
+                                  claudeSettings: limits?.claudeSettings ?? "")
         tabs.append(tab)
         selected = tab.id
     }
@@ -101,12 +130,14 @@ private struct TabLabel: View {
 
 private struct TerminalContent: View {
     @ObservedObject var tab: TerminalSession
+    let limit: AgentLimit?
     var body: some View {
         VStack(spacing: 0) {
             TerminalPane(tab: tab).background(Color(red: 0.08, green: 0.13, blue: 0.12))
             HStack {
                 Text(tab.folder.path).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                if let limit { LimitText(limit: limit).lineLimit(1).layoutPriority(1) }
                 Text(tab.status)
             }.font(.caption).padding(.horizontal, 14).frame(height: 30)
                 .foregroundColor(muted).background(Color.white)
@@ -146,11 +177,12 @@ struct TerminalWorkspaceView: View {
                 }.frame(height: 35)
             }
             if let tab = workspace.current {
-                TerminalContent(tab: tab).id(tab.id)
+                TerminalContent(tab: tab, limit: workspace.limits?.of(tab.tool)).id(tab.id)
             } else {
                 launcher
             }
         }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(paper)
+            .task { await workspace.watchLimits(model) }
     }
 
     private var launcher: some View {
@@ -174,13 +206,17 @@ struct TerminalWorkspaceView: View {
             HStack(spacing: 12) {
                 ForEach(TerminalTool.allCases) { tool in
                     Button { workspace.launch(tool) } label: {
-                        VStack(alignment: .leading, spacing: 20) {
-                            Image(systemName: tool.icon).font(.system(size: 22)).foregroundColor(forest)
+                        VStack(alignment: .leading, spacing: 14) {
+                            Image(systemName: tool.icon).font(.system(size: 22)).foregroundColor(forest).frame(height: 26)
                             HStack {
                                 Text(tool.rawValue).font(.headline)
                                 Spacer()
                                 Image(systemName: "arrow.right")
                             }
+                            Group {
+                                if let limit = workspace.limits?.of(tool) { LimitText(limit: limit, stacked: true) }
+                                else { Text(tool == .shell ? "打开普通终端" : "正在读取额度…").foregroundColor(muted) }
+                            }.font(.caption).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                         }.padding(16).frame(maxWidth: .infinity).background(sage).cornerRadius(12)
                     }.buttonStyle(.plain)
                 }
