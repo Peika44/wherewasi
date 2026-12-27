@@ -424,10 +424,11 @@ def refresh_codex_live(every=60):
     return thread
 
 
-def codex_status():
+def codex_status(refresh=True):
     """The latest of: Codex's live reading, the numbers in its logs, or a refusal for its usage limit seen by a
     task here."""
-    refresh_codex_live()
+    if refresh:
+        refresh_codex_live()
     limit = codex_limit()
     try:
         live = json.loads((root() / 'codex-live.json').read_text())
