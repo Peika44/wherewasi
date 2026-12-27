@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.request
 
-from . import focus, i18n, store, semantics
+from . import focus, i18n, self_command, store, semantics
 from .text import has_cjk, trunc
 
 PUSH_GAP = 60  # seconds between two pushes for one session
@@ -36,7 +36,7 @@ def click_action(key: str) -> list:
     """What clicking the notification does: open the wwi:// link if its handler is installed, else run wwi go."""
     if (store.home() / "links-installed").exists():
         return ["-open", focus.url_for(key)]
-    cmd = " ".join(shlex.quote(a) for a in [sys.executable, "-m", "wherewasi", "go", key])
+    cmd = " ".join(shlex.quote(a) for a in self_command("go", key))
     return ["-execute", cmd]
 
 
@@ -126,7 +126,7 @@ def for_session(sess: dict, in_hook: bool = False) -> None:
 def push_later(key: str) -> None:
     """Send the push from a detached process, so the hook returns at once."""
     try:
-        subprocess.Popen([sys.executable, "-m", "wherewasi", "_push", key], stdin=subprocess.DEVNULL,
+        subprocess.Popen(self_command("_push", key), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     except Exception:
         store.log_error("push spawn")

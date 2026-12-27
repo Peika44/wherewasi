@@ -25,7 +25,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from . import store, semantics
+from . import self_command, store, semantics
 from .text import heuristic_card, trunc
 
 
@@ -945,7 +945,7 @@ def dispatch():
             if lock is None:
                 continue
         # Worker claims under its own lock and transaction; duplicate launch is harmless.
-        subprocess.Popen([sys.executable, '-m', 'wherewasi.remote', '_worker', tid],
+        subprocess.Popen(self_command('remote', '_worker', tid),
                          cwd=str(Path(__file__).resolve().parent.parent), stdin=subprocess.DEVNULL,
                          env=dict(os.environ, WWI_HOME=str(store.home().resolve())),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
