@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="xterm.css">
+<style>
+html, body { height: 100%; margin: 0; overflow: hidden; background: #15201f; }
+#screen { position: absolute; inset: 12px 6px 12px 14px; }
+.xterm-viewport::-webkit-scrollbar { width: 8px; }
+.xterm-viewport::-webkit-scrollbar-thumb { background: #425350; border-radius: 6px; }
+</style>
+<script defer src="xterm.js"></script>
+<script defer src="addon-fit.js"></script>
+<script defer src="terminal.js"></script>
+</head>
+<body><div id="screen"></div></body>
+</html>

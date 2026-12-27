@@ -260,11 +260,14 @@ def refile_codex(sid: str, app: str, rollout: str) -> None:
 
 
 def handle_codex_hook(payload: dict, rollout: str):
-    """A hook event from Codex: only the ChatGPT app's threads. A terminal's turns arrive through `notify`."""
+    """A hook event from Codex. The ChatGPT app's threads live by these; for a terminal's, only the prompt counts:
+    its reply arrives through `notify`, which says nothing of a turn that is running or failed."""
     sid = payload.get("session_id") or "unknown"
     key = f"codex:{sid}"
     event, now = payload.get("hook_event_name", ""), time.time()
     if not (codex_app(rollout) or (store.get_session(key) or {}).get("app")):
+        if event == "UserPromptSubmit" and terminal_codex(rollout):
+            terminal_codex_prompt(key, sid, payload, rollout, now)
         return None
     refile_codex(sid, "chatgpt", rollout)
     store.append_event({"agent": "codex", "event": event, "key": key})
@@ -297,6 +300,28 @@ def handle_codex_hook(payload: dict, rollout: str):
         sess = store.update_session(key, {**fields, "status": "idle", "prompt_missed": missed})
         spawn_worker(key, sess.get("turn", 0), do_notify=False)
     return None
+
+
+def terminal_codex(rollout) -> bool:
+    """A conversation someone types in a terminal: not a subagent, a background call or `codex exec`."""
+    meta = codex_meta(rollout) if rollout else {}
+    origin = str(meta.get("originator") or "").lower()
+    return bool(origin) and "exec" not in origin and not _is_desktop(meta) and not _is_subagent(meta)
+
+
+def terminal_codex_prompt(key: str, sid: str, payload: dict, rollout: str, now: float) -> None:
+    prompt = trunc(strip_wrappers(payload.get("prompt") or ""), 300)
+    cwd = payload.get("cwd") or os.getcwd()
+    turn_id = str(payload.get("turn_id") or "")
+    refile_codex(sid, "", rollout)
+    store.append_event({"agent": "codex", "event": "UserPromptSubmit", "key": key})
+    store.update_session(key, {
+        "agent": "codex", "app": "", "session_id": sid, "cwd": cwd, "project": project_name(cwd),
+        "branch": git_branch(cwd) or None, "rollout_path": rollout, "term": _term(), "status": "working",
+        "status_since": now, "activity_at": now, "waiting_reason": "", "waiting_kind": "", "ended_at": 0,
+        "last_user": prompt, "card": {}, "turn_id": turn_id if _UUID7.fullmatch(turn_id) else None,
+        "prompted": True,  # this turn is counted: notify only completes it
+    }, defaults={"goal": prompt}, incr_turn=True)
 
 
 def find_codex_rollout(thread_id: str):
@@ -392,12 +417,13 @@ def handle_codex(payload: dict) -> None:
         "branch": git_branch(cwd) or None,  # None: not written outside a repo
         "rollout_path": rollout,
         "app": app,
+        "prompted": False,
     }
     turn_id = str(payload.get("turn-id") or "")  # UUIDv7: later turns sort later
     if _UUID7.fullmatch(turn_id):
         fields["turn_id"] = turn_id
     sess = store.update_session(
-        key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=True,
+        key, fields, defaults={"goal": trunc(user_text, 300)}, incr_turn=not current.get("prompted"),
         unless=lambda s: (app and s.get("hooked")) or (fields.get("turn_id") or "~") < (s.get("turn_id") or ""))
     if sess is None:
         return

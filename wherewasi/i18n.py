@@ -61,7 +61,7 @@ def status(st: str) -> str:
 
 
 def phrase(st: str) -> str:
-    """The status inside a sentence ("oura · codex needs you"): the same words as status(), in lower case."""
+    """The status inside a sentence ("garden-log · codex needs you"): the same words as status(), in lower case."""
     word = STATUS[lang()].get(st) or STATUS[lang()]["idle"]
     return word.lower()
 

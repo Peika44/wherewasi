@@ -81,12 +81,36 @@ class AppSessions(unittest.TestCase):
         self.hook("Stop", path=path)
         self.assertEqual(store.load_sessions(), {})
 
-    def test_terminal_codex_is_left_to_notify(self):
-        path = self.rollout(originator="codex-tui", source="cli")
-        self.hook("UserPromptSubmit", path=path, prompt="hi")
-        self.hook("Stop", path=path)
-        self.assertEqual(store.load_sessions(), {})
+    def test_terminal_codex_shows_from_its_prompt_and_notify_completes_the_turn(self):
+        path = self.rollout(originator="codex-tui")
+        self.hook("UserPromptSubmit", path=path, prompt="hi", turn_id="01a2a703-5322-78b2-916c-19ff22335b1e")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["agentLabel"], card["title"], card["status"], card["turn"]), ("Codex", "hi", "working", 1))
+        self.hook("Stop", path=path)  # left to notify
+        self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
         self.for_session.assert_not_called()
+        self.notify_turn("old", "late", "01a2a6eb-131c-70b0-8c1b-9577904aeacd")
+        self.assertEqual(desktop.snapshot()["cards"][0]["status"], "working")
+        self.notify_turn("hi", "done", "01a2a703-5322-78b2-916c-19ff22335b1e")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["reply"], card["status"], card["turn"]), ("done", "idle", 1))
+        self.for_session.assert_called_once()
+        self.notify_turn("next", "without a prompt event")
+        self.assertEqual(desktop.snapshot()["cards"][0]["turn"], 2)
+
+    def test_failed_terminal_codex_turn_stays_listed_without_a_reply(self):
+        path = self.rollout(originator="codex-tui")
+        self.hook("UserPromptSubmit", path=path, prompt="看看还有什么要改的")
+        with open(path, "a") as f:  # e.g. the usage limit: Codex sends no notify
+            f.write(json.dumps({"timestamp": "2099-01-01T00:00:00.000Z", "type": "event_msg",
+                                "payload": {"type": "task_complete", "last_agent_message": None}}) + "\n")
+        card = desktop.snapshot()["cards"][0]
+        self.assertEqual((card["status"], card["reply"], card["progress"]), ("idle", "", "这一轮没有回复，可能中途停了"))
+
+    def test_codex_exec_and_terminal_subagents_do_not_show_from_a_prompt(self):
+        for meta in ({"originator": "codex_exec"}, {"originator": "codex-tui", "source": {"subagent": "review"}}):
+            self.hook("UserPromptSubmit", path=self.rollout(**meta), prompt="hi")
+        self.assertEqual(store.load_sessions(), {})
 
     def test_misfiled_session_is_merged_with_its_note(self):
         store.update_session("claude:" + TID, {"agent": "claude", "note": "问 Leo", "note_at": 5, "status": "idle"})

@@ -73,6 +73,8 @@ def _controlling_tty(pid: int) -> str:
 def capture(env=None, pid=None) -> dict:
     env = os.environ if env is None else env
     term = {"program": env.get("TERM_PROGRAM", "")}
+    if env.get("TERM_PROGRAM") == "Wherewasi" and env.get("WWI_TERMINAL_ID"):
+        term["wherewasi"] = env["WWI_TERMINAL_ID"]
     if env.get("TMUX") and env.get("TMUX_PANE"):
         term["tmux_pane"] = env["TMUX_PANE"]
         term["tmux_socket"] = env["TMUX"].split(",")[0]
