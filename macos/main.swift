@@ -23,6 +23,7 @@ final class InboxModel: ObservableObject {
     @Published var drafts = [String: String]()
     @Published var delivery = [String: String]()
     @Published var selected: SessionCard? = nil
+    var terminalAction: ((String, Bool) -> Bool)?
     var onCount: ((Int) -> Void)?
     var timer: Timer?
     let demo = CommandLine.arguments.contains("--demo")
@@ -123,10 +124,18 @@ final class InboxModel: ObservableObject {
                     self.refreshing = false
                     if self.loading { self.loading = false }
                     guard all == self.showAll else { self.refresh(); return }
-                    if self.cards != result.cards {
-                        self.cards = result.cards
+                    let incoming = result.cards.map { item -> SessionCard in
+                        guard let id = item.terminalID, self.terminalAction?(id, false) == true else { return item }
+                        var card = item
+                        card.canReturn = true
+                        card.returnReason = "返回内置终端"
+                        card.replyBlock = "此会话已在内置终端打开，直接回到原标签页输入。"
+                        return card
+                    }
+                    if self.cards != incoming {
+                        self.cards = incoming
                         if let current = self.selected {
-                            let fresh = result.cards.first { $0.id == current.id }
+                            let fresh = incoming.first { $0.id == current.id }
                             if fresh != current { self.selected = fresh }
                         }
                         self.onCount?(result.cards.filter { $0.hasAction }.count)
@@ -147,6 +156,11 @@ final class InboxModel: ObservableObject {
     func jump(_ card: SessionCard) {
         guard card.canReturn, jumping == nil else { return }
         if demo { message = "演示模式不会打开真实会话。"; return }
+        if let id = card.terminalID, terminalAction?(id, true) == true {
+            selected = nil
+            filter = "terminal"
+            return
+        }
         jumping = card.id
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -312,8 +326,15 @@ struct CardDetail: View {
                                    set: { model.drafts[card.id] = $0 })
         VStack(alignment: .leading, spacing: 7) {
             if let message = model.delivery[card.id], !message.isEmpty {
-                ScrollView { Text(message).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(height: message.contains("\n") ? 90 : 36).foregroundColor(statusTint("needs_you"))
+                HStack(alignment: .top, spacing: 10) {
+                    ScrollView {
+                        Text("上次发送 · " + message).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: message.contains("\n") ? 90 : 36)
+                    Button { model.delivery[card.id] = nil } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }.buttonStyle(.plain).help("关闭上次发送的提示")
+                }.foregroundColor(statusTint("needs_you"))
             }
             if busy {
                 HStack {
@@ -428,7 +449,7 @@ struct CardDetail: View {
         if !card.latestReply.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("最近回复").font(.system(size: 13, weight: .semibold)).foregroundColor(forest)
+                    Text(card.status == "working" ? "上一轮回复" : "最近回复").font(.system(size: 13, weight: .semibold)).foregroundColor(forest)
                     Spacer()
                     Button {
                         NSPasteboard.general.clearContents()
@@ -503,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var item: NSStatusItem!
     let model = InboxModel()
+    @MainActor lazy var terminals = TerminalWorkspace()
     lazy var notebook = Notebook(demo: model.demo)
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Load the packaged artwork directly even if the Dock cached a placeholder
@@ -530,8 +552,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = "wherewasi"; window.minSize = NSSize(width: 850, height: 600)
         if model.demo && CommandLine.arguments.contains("--notebook") { model.filter = "notebook" }
         if model.demo && CommandLine.arguments.contains("--tasks") { model.filter = "tasks" }
+        model.terminalAction = { [weak self] id, activate in
+            guard let workspace = self?.terminals,
+                  let tab = workspace.tabs.first(where: { $0.id.uuidString == id && !$0.ended }) else { return false }
+            if activate { workspace.selected = tab.id }
+            return true
+        }
+        if !model.demo && (CommandLine.arguments.contains("--terminal") ||
+                          UserDefaults.standard.bool(forKey: "lastPageWasTerminal")) {
+            model.filter = "terminal"
+        }
         notebook.load()
-        window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook))
+        window.contentView = NSHostingView(rootView: InboxView(model: model, notebook: notebook, terminals: terminals))
         window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "◧ 0"
@@ -562,6 +594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationDidResignActive(_ notification: Notification) { notebook.flush() }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        for tab in terminals.tabs { tab.stop() }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         notebook.flush()
         if !model.sending.isEmpty {
@@ -571,6 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             wait.runModal()
             return .terminateCancel
         }
+        guard terminals.allowQuit() else { return .terminateCancel }
         guard notebook.dirty else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "备忘录还有未保存的修改"

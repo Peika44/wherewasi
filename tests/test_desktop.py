@@ -6,7 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from wherewasi import cli, desktop, hooks, notify, semantics, store, text
+from wherewasi import cli, desktop, focus, hooks, notify, semantics, store, text
 
 RECAP = ('recap: Open Oura 已经改成在 MacBook 上写代码、在 mini 上构建，mini 也会自动续签，'
          '代码备份在私有 GitHub 仓库 Peika44/open_health。下一步：在 iPhone 的「设置 → 通用 → VPN 与设备管理」'
@@ -30,6 +30,17 @@ class Desktop(unittest.TestCase):
         hooks.handle_codex({'type': 'agent-turn-complete', 'thread-id': tid, 'cwd': '/demo/app',
                             'input-messages': [prompt], 'last-assistant-message': reply})
         return store.get_session('codex:' + tid)
+
+    def test_only_embedded_terminal_exports_tab_identity(self):
+        with patch.object(focus, '_controlling_tty', return_value=''):
+            env = {'TERM_PROGRAM': 'Wherewasi', 'WWI_TERMINAL_ID': 'my-tab'}
+            term = focus.capture(env)
+            self.assertNotIn('wherewasi', focus.capture(dict(env, TERM_PROGRAM='Apple_Terminal')))
+        sess = self.session('test', 'done')
+        store.update_session(sess['key'], {'term': term})
+        card = desktop.snapshot()['cards'][0]
+        self.assertEqual(card['terminalID'], 'my-tab')
+        self.assertFalse(card['canReturn'])  # only the owning window can confirm the tab still exists
 
     def test_useful_recap_has_progress_and_specific_next_step(self):
         s = self.session('让 Open Oura 在手机运行', RECAP)

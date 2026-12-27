@@ -25,13 +25,16 @@ struct SearchField: View {
 struct InboxView: View {
     @ObservedObject var model: InboxModel
     let notebook: Notebook
+    @ObservedObject var terminals: TerminalWorkspace
     @StateObject private var panel = RemotePanel()
     @State private var taskDraft = ""
     @State private var destination: UUID?
     var body: some View {
         HStack(spacing: 0) {
-            Sidebar(model: model, book: notebook, hasPanel: panel.url != nil && !model.demo)
-            if model.filter == "remote" {
+            Sidebar(model: model, book: notebook, terminalCount: terminals.tabs.count, hasPanel: panel.url != nil && !model.demo)
+            if model.filter == "terminal" {
+                TerminalWorkspaceView(workspace: terminals, model: model)
+            } else if model.filter == "remote" {
                 RemotePanelView(panel: panel)
             } else if model.filter == "notebook" {
                 NotebookView(book: notebook, model: model, demo: model.demo)
@@ -41,6 +44,9 @@ struct InboxView: View {
                 SessionsView(model: model)
             }
         }.foregroundColor(ink).tint(forest).preferredColorScheme(.light)
+            .onChange(of: model.filter) { value in
+                if !model.demo { UserDefaults.standard.set(value == "terminal", forKey: "lastPageWasTerminal") }
+            }
             .sheet(item: $model.selected) { card in
                 CardDetail(card: model.selected ?? card, model: model, book: notebook)
             }
@@ -50,6 +56,7 @@ struct InboxView: View {
 private struct Sidebar: View {
     @ObservedObject var model: InboxModel
     @ObservedObject var book: Notebook
+    let terminalCount: Int
     let hasPanel: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -63,6 +70,9 @@ private struct Sidebar: View {
             nav("working", "进行中", "circle.dotted")
             nav("unread", "未读回复", "envelope")
             nav("idle", "已回复与空闲", "text.bubble")
+            if !model.demo {
+                nav("terminal", "本机终端", "terminal").keyboardShortcut("j").help("打开本机终端 (⌘J)")
+            }
             if hasPanel {
                 nav("remote", "远程任务", "paperplane")
                     .help("在 App 内新建远程任务或继续发送指令 (⌘⇧P)")
@@ -107,7 +117,7 @@ private struct Sidebar: View {
                 }
             }
             Spacer(minLength: 6)
-            if !["notebook", "tasks", "remote"].contains(model.filter) {
+            if !["notebook", "tasks", "remote", "terminal"].contains(model.filter) {
                 Toggle("包含辅助与历史记录", isOn: Binding(get: { model.showAll }, set: { model.showAll = $0; model.refresh() }))
                     .toggleStyle(.checkbox).font(.system(size: 11))
                 if model.hidden > 0 && !model.showAll {
@@ -129,6 +139,7 @@ private struct Sidebar: View {
         let active = model.filter == status
         let count: Int
         switch status {
+        case "terminal": count = terminalCount
         case "remote": count = 0
         case "notebook": count = book.notes.count
         case "tasks": count = book.pendingCount

@@ -72,6 +72,7 @@ def snapshot(show_all=False):
                           cwd=view['cwd'], source=view['source'], note=view['note'],
                           auxiliary=semantics.auxiliary_reason(sess),
                           agentLabel=agent_label(sess), messages=messages(sess),
+                          terminalID=(sess.get('term') or {}).get('wherewasi'),
                           canReturn=can_return, returnReason=return_reason))
     return dict(cards=cards, hidden=hidden)
 

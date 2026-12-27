@@ -7,8 +7,9 @@ struct SessionCard: Codable, Identifiable, Equatable {
     let hasAction: Bool
     let options: [String]
     let cwd, source, note, auxiliary: String
-    let canReturn: Bool
-    let returnReason: String
+    var canReturn: Bool
+    var returnReason: String
+    var terminalID: String? = nil
     var replyBlock: String? = nil
     var turn: Int? = nil
     var reply: String? = nil
@@ -17,7 +18,7 @@ struct SessionCard: Codable, Identifiable, Equatable {
     var origin: String { agentLabel ?? agent }
     var unanswered: Bool { (messages ?? []).isEmpty ? (reply ?? "").isEmpty : messages?.last?.role == "user" }
     /// The button's words: which app opens, or just "the session" for a terminal.
-    var openLabel: String { returnReason.hasPrefix("在 ") ? returnReason : "返回会话" }
+    var openLabel: String { returnReason.hasPrefix("在 ") || returnReason == "返回内置终端" ? returnReason : "返回会话" }
 }
 
 extension SessionCard {
