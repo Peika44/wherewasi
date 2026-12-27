@@ -84,7 +84,7 @@ def _remove_hooks(hooks) -> int:
     for event in list(hooks):
         new_groups = []
         for g in hooks[event]:
-            kept = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
+            kept = [h for h in g.get("hooks", []) if not _OURS.search(h.get("command", ""))]
             removed += len(g.get("hooks", [])) - len(kept)
             if kept:
                 new_groups.append({**g, "hooks": kept})
@@ -96,6 +96,8 @@ def _remove_hooks(hooks) -> int:
 
 
 _OLD_FORM = re.compile(r"-m\s+wherewasi\s+hook\b")
+# Only a command that runs our hook is ours, not one that merely mentions wherewasi (a path, say).
+_OURS = re.compile(_OLD_FORM.pattern + r"|from wherewasi\.cli import main\b.*\shook\s")
 
 
 def _left_over(hooks) -> str:
@@ -103,7 +105,7 @@ def _left_over(hooks) -> str:
     n = sum(bool(_OLD_FORM.search(h.get("command", ""))) for groups in (hooks or {}).values() for g in groups
             for h in g.get("hooks", []))
     return (f"\n! {n} edited hooks still use `python -m wherewasi`, which can run files from the project folder. "
-            f"Replace that part with:\n  {shlex.join(hook_command('claude'))}") if n else ""
+            f"In each, replace everything from the Python path to `hook claude` with:\n  {shlex.join(hook_command('claude'))}") if n else ""
 
 
 def _upgrade_hooks(hooks) -> int:
@@ -137,7 +139,7 @@ def install_claude() -> str:
     added = []
     for event in CLAUDE_EVENTS:
         groups = hooks.setdefault(event, [])
-        if any(MARK in h.get("command", "") for g in groups for h in g.get("hooks", [])):
+        if any(_OURS.search(h.get("command", "")) for g in groups for h in g.get("hooks", [])):
             continue
         group = {"hooks": [{"type": "command", "command": cmd}]}
         if event == "Notification":
@@ -223,7 +225,7 @@ def _install_notify() -> str:
                     old = None
                 if old is None and "-m" in lines[i]:
                     return (f"! Codex: can't read the `notify` in {p}. It uses `python -m wherewasi`, which can run files "
-                            f"from the project folder. Replace that part with:\n  {_toml_array(hook_command('codex'))[1:-1]}")
+                            f"from the project folder. Replace everything from the Python path to \"codex\" with:\n  {_toml_array(hook_command('codex'))[1:-1]}")
                 old = old or []
                 new = _upgrade(old, "codex")
                 if new == old:
@@ -265,7 +267,9 @@ def _uninstall_codex_hooks() -> str:
         return ""
     _backup(p)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
-    return f"\n- Codex: removed {removed} hooks from {p}"
+    note = (". Codex approves hooks by their position: open `codex`, run /hooks and check that your other hooks are "
+            "still approved") if data["hooks"] else ""
+    return f"\n- Codex: removed {removed} hooks from {p}{note}"
 
 
 def _uninstall_notify() -> str:
@@ -286,8 +290,11 @@ def _uninstall_notify() -> str:
                 arr = None
             if not isinstance(arr, list):
                 return f"! Codex: can't read the `notify` in {p}; remove wherewasi from it yourself"
-            changed = True
             left = _unhook(arr, "codex")
+            changed = changed or left != arr
+            if left == arr:  # it only mentions wherewasi
+                out.append(line)
+                continue
             if left:
                 out.append(f"notify = {_toml_array(left)}")
             continue

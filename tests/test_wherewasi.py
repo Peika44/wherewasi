@@ -231,6 +231,26 @@ class Install(Base):
         self.assertEqual(json.loads(line[len("notify = "):]), ["/tool", "turn-ended", "--previous-notify", '["/a b", "x"]'])
         self.assertNotIn(MARK_HOOK, c.with_name("hooks.json").read_text())
 
+    def test_uninstall_keeps_hooks_that_only_mention_wherewasi(self):
+        mine = {"type": "command", "command": "afplay /Users/me/wherewasi/hook ding.aiff"}
+        claude, codex = install.claude_settings_path(), install.codex_config_path()
+        for p in (claude, codex):
+            p.parent.mkdir(parents=True)
+        codex.write_text('notify = ["/me/wherewasi/n.sh"]  # mine\n')
+        ours = [{"type": "command", "command": c} for c in ("/py -m wherewasi hook claude",
+                "X=1 /py -m wherewasi hook claude || true", shlex.join(install.hook_command("claude")))]
+        for p in (claude, codex.with_name("hooks.json")):
+            p.write_text(json.dumps({"hooks": {"Stop": [{"hooks": ours}, {"hooks": [mine]}]}}))
+        install.uninstall_claude()
+        said = install.uninstall_codex()
+        for p in (claude, codex.with_name("hooks.json")):
+            self.assertEqual(json.loads(p.read_text())["hooks"], {"Stop": [{"hooks": [mine]}]})
+        self.assertIn("still approved", said)  # the hook moved up, so Codex asks again
+        self.assertIn("nothing to remove", said)
+        self.assertEqual(codex.read_text(), 'notify = ["/me/wherewasi/n.sh"]  # mine\n')
+        install.install_claude()  # and it does not count as installed
+        self.assertEqual(len(json.loads(claude.read_text())["hooks"]["Stop"]), 2)
+
     def test_nested_notify_without_a_chain_leaves_the_other_tool(self):
         c = install.codex_config_path()
         c.parent.mkdir(parents=True)
