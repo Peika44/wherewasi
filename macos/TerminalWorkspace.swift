@@ -30,6 +30,11 @@ final class TerminalWorkspace: ObservableObject {
     func watchLimits(_ model: InboxModel) async {
         var args = ["limits", "--cached"]
         while !Task.isCancelled {
+            // Closing the window hides it without ending this task: don't start Codex for nobody.
+            guard NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
             let request = args
             let found = await Task.detached { try? JSONDecoder().decode(AgentLimits.self, from: model.bridge(request)) }.value
             if let found, found != limits { limits = found }
@@ -216,7 +221,7 @@ struct TerminalWorkspaceView: View {
                             Group {
                                 if let limit = workspace.limits?.of(tool) { LimitText(limit: limit, stacked: true) }
                                 else { Text(tool == .shell ? "打开普通终端" : "正在读取额度…").foregroundColor(muted) }
-                            }.font(.caption).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
+                            }.font(.caption).lineLimit(2, reservesSpace: true).minimumScaleFactor(0.75).multilineTextAlignment(.leading)
                         }.padding(16).frame(maxWidth: .infinity).background(sage).cornerRadius(12)
                     }.buttonStyle(.plain)
                 }

@@ -19,7 +19,11 @@ def save_claude(status):
     found = status.get('rate_limits') if isinstance(status, dict) else None
     if not isinstance(found, dict):
         return
-    windows = remote.codex_windows({'primary': found.get('five_hour'), 'secondary': found.get('seven_day')},
+    def window(name):  # over the limit is nothing left, not an unknown window
+        w = found.get(name)
+        used = w.get('used_percentage') if isinstance(w, dict) else None
+        return dict(w, used_percentage=min(used, 100)) if isinstance(used, (int, float)) else None
+    windows = remote.codex_windows({'primary': window('five_hour'), 'secondary': window('seven_day')},
                                    used='used_percentage')
     if windows:
         remote.save_json(CLAUDE_FILE, dict(windows, at=time.time()))
@@ -35,7 +39,8 @@ def claude_settings():
     except (OSError, ValueError, AttributeError):
         return ''
     source = str(Path(__file__).resolve().parents[1])
-    command = f'PYTHONPATH={shlex.quote(source)} {shlex.quote(sys.executable)} -m wherewasi.desktop claude-status'
+    # `python -m` imports from the current folder first: never run a project's own json.py or wherewasi/.
+    command = f'cd / && PYTHONPATH={shlex.quote(source)} {shlex.quote(sys.executable)} -m wherewasi.desktop claude-status'
     return json.dumps({'statusLine': {'type': 'command', 'command': command}})
 
 
@@ -48,11 +53,26 @@ def _claude():
         return None
 
 
+def _age(at, now):
+    minutes = int((now - at) / 60)
+    if minutes < 10:
+        return []
+    return [f'{minutes} 分钟前' if minutes < 60 else f'{minutes // 60} 小时前' if minutes < 1440 else f'{minutes // 1440} 天前']
+
+
+def _clock(resets, now):
+    try:
+        return time.strftime('%H:%M' if resets - now < 86400 else '%m-%d %H:%M', time.localtime(resets))
+    except (OverflowError, ValueError, OSError):  # not a real time: say nothing about it
+        return ''
+
+
 def describe(limit, now=None):
     """One line: what is left of each window, and when a nearly spent one resets. low: under 20% left."""
     now = time.time() if now is None else now
     if limit.get('blocked'):
-        return dict(text='额度已用完' + (f"，{limit['until']} 恢复" if limit.get('until') else ''), low=True)
+        text = '额度已用完' + (f"，{limit['until']} 恢复" if limit.get('until') else '')
+        return dict(text=' · '.join([text] + _age(limit['at'], now)), low=True)
     parts, low = [], False
     for key, fallback in (('primary', '5 小时'), ('secondary', '本周')):
         window = limit.get(key)
@@ -67,14 +87,11 @@ def describe(limit, now=None):
         text = f'{name}剩 {left}%'
         if left < 20:
             low = True
-            if resets:
-                day = '%H:%M' if resets - now < 86400 else '%m-%d %H:%M'
-                text += f"（{time.strftime(day, time.localtime(resets))} 重置）"
+            clock = _clock(resets, now) if resets else ''
+            if clock:
+                text += f'（{clock} 重置）'
         parts.append(text)
-    minutes = int((now - limit['at']) / 60)
-    if minutes >= 10:
-        parts.append(f'{minutes} 分钟前' if minutes < 60 else f'{minutes // 60} 小时前' if minutes < 1440 else f'{minutes // 1440} 天前')
-    return dict(text=' · '.join(parts), low=low)
+    return dict(text=' · '.join(parts + _age(limit['at'], now)), low=low)
 
 
 def snapshot(live=True):

@@ -59,6 +59,7 @@ class Limits(unittest.TestCase):
         past = limits.describe({'primary': {'used_percent': 100, 'resets_at': now - 1}, 'at': now - 7200}, now)
         self.assertEqual(past, {'text': '5 小时额度已重置 · 2 小时前', 'low': False})
         self.assertEqual(limits.describe({'blocked': True, 'until': '4:39 AM', 'at': now}, now)['text'], '额度已用完，4:39 AM 恢复')
+        self.assertEqual(limits.describe({'blocked': True, 'until': '', 'at': now - 3 * 86400}, now)['text'], '额度已用完 · 3 天前')
 
     def test_codex_is_asked_only_for_a_live_reading(self):
         reading = {'primary': {'used_percent': 40, 'window_minutes': 300}, 'at': time.time()}
@@ -81,12 +82,20 @@ class Limits(unittest.TestCase):
         path.write_text('{broken')
         self.assertEqual(limits.claude_settings(), '')
 
-    def test_the_status_line_command_runs_from_another_folder(self):
+    def test_the_status_line_command_never_runs_the_projects_own_files(self):
+        (self.tmp / 'json.py').write_text("open('ran', 'w')")
+        (self.tmp / 'wherewasi').mkdir()
+        (self.tmp / 'wherewasi' / '__init__.py').write_text("open('ran', 'w')")
         command = json.loads(limits.claude_settings())['statusLine']['command']
         value = json.dumps({'rate_limits': {'five_hour': {'used_percentage': 5}}})
         done = subprocess.run(['/bin/sh', '-c', command], input=value, text=True, capture_output=True, cwd=self.tmp, timeout=20)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
         self.assertEqual(limits.snapshot(live=False)['claude']['text'], '5 小时剩 95%')
+        self.assertFalse((self.tmp / 'ran').exists())
+
+    def test_odd_numbers_do_not_break_the_page(self):
+        self.status({'rate_limits': {'five_hour': {'used_percentage': 101, 'resets_at': 1e300}}})
+        self.assertEqual(limits.snapshot(live=False)['claude']['text'], '5 小时剩 0%')
 
 
 if __name__ == '__main__':
