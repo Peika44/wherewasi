@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from . import cli, semantics, store
-from .text import cap_recent, heuristic_card, trunc
+from .text import cap_recent, heuristic_card, strip_wrappers, trunc
 
 
 def unavailable(sess, state):
@@ -244,7 +244,9 @@ def send(key, turn, prompt):
             # A shared daemon runs its own notification hooks. A matching turn
             # is already recorded; never append it twice or flag it as a race.
             latest = store.get_session(key) or {}
-            if latest.get('turn') == turn + 1 and (latest.get('recent') or [])[-2:] == recent[-2:]:
+            # Or its prompt is, and the notification with the reply is on its way.
+            pending = latest.get('prompted') and latest.get('last_user') == trunc(strip_wrappers(prompt), 300)
+            if latest.get('turn') == turn + 1 and (pending or (latest.get('recent') or [])[-2:] == recent[-2:]):
                 return dict(ok=True, message='')
             return dict(ok=True, message='已收到回复，但原会话也有更新，未覆盖新消息。', reply=reply)
         return dict(ok=True, message='')

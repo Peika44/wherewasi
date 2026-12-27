@@ -79,6 +79,15 @@ else:
         self.assertEqual(result['reply'], 'old answer')
         self.assertEqual(store.get_session(key)['last_user'], 'new')
 
+    def test_shared_service_recording_the_prompt_first_is_not_a_race(self):
+        key = self.session()
+        def prompted(*args):
+            store.update_session(key, {'last_user': 'mine', 'status': 'working', 'prompted': True}, incr_turn=True)
+            return 'answer'
+        with patch.object(local_reply, 'run_agent', prompted):
+            self.assertEqual(local_reply.send(key, 1, 'mine'), {'ok': True, 'message': ''})
+        self.assertEqual(store.get_session(key)['turn'], 2)
+
     def test_never_dispatch_busy_desktop_approval_or_invalid_sessions(self):
         for fields in [dict(status='working'), dict(status='ended'), dict(app='chatgpt'),
                        dict(waiting_kind='permission_prompt'), dict(session_id='--last')]:

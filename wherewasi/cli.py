@@ -118,7 +118,7 @@ def live_status(sess: dict, gone=frozenset()) -> str:
     if sess.get("key") in gone:
         return "ended"
     since = sess.get("status_since") or 0
-    if status == "working" and sess.get("hooked") and codex_turn_ended(sess.get("rollout_path") or "", since):
+    if status == "working" and (sess.get("hooked") or sess.get("prompted")) and codex_turn_ended(sess.get("rollout_path") or "", since):
         return "idle"
     watch = None
     if sess.get("agent") == "codex" and not sess.get("hooked"):  # hooks say when a turn starts
