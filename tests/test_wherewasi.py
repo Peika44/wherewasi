@@ -165,6 +165,9 @@ class Summarizer(Base):
         self.assertEqual(sess["status"], "needs_you")  # source request is still unresolved
 
 
+MARK_HOOK = "from wherewasi.cli"
+
+
 class Install(Base):
     def test_claude_install_is_idempotent_and_reversible(self):
         p = install.claude_settings_path()
@@ -184,13 +187,17 @@ class Install(Base):
     def test_hooks_never_run_the_projects_own_files(self):
         project = Path(self.tmp.name) / "project"
         (project / "wherewasi").mkdir(parents=True)
-        for name in ("json.py", "typing.py", "wherewasi/__init__.py"):
+        for name in ("json.py", "typing.py", "site.py", "wherewasi/__init__.py"):
             (project / name).write_text("open('ran', 'w')")
         payload = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "safe", "cwd": str(project), "prompt": "hi"})
-        env = {**os.environ, "WWI_INTERNAL": ""}
-        done = subprocess.run(shlex.join(install.hook_command("claude")), shell=True, input=payload, text=True,
-                              capture_output=True, cwd=project, env=env, timeout=30)
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        for path in (None, ":/x", "/x:", "."):  # an empty entry is the current folder, read before any code runs
+            env = {**os.environ, "WWI_INTERNAL": ""}
+            env.pop("PYTHONPATH", None)
+            if path:
+                env["PYTHONPATH"] = path
+            done = subprocess.run(shlex.join(install.hook_command("claude")), shell=True, input=payload, text=True,
+                                  capture_output=True, cwd=project, env=env, timeout=30)
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
         self.assertEqual(store.get_session("claude:safe")["last_user"], "hi")
         self.assertFalse((project / "ran").exists())
 
@@ -219,6 +226,40 @@ class Install(Base):
         self.assertEqual(json.loads(c.with_name("hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["command"], new)
         self.assertTrue(install.install_codex().startswith("="))
         self.assertNotIn("\n", install.install_codex())
+        install.uninstall_codex()  # only ours goes, from both files
+        line = c.read_text().split("\n", 1)[0]
+        self.assertEqual(json.loads(line[len("notify = "):]), ["/tool", "turn-ended", "--previous-notify", '["/a b", "x"]'])
+        self.assertNotIn(MARK_HOOK, c.with_name("hooks.json").read_text())
+
+    def test_nested_notify_without_a_chain_leaves_the_other_tool(self):
+        c = install.codex_config_path()
+        c.parent.mkdir(parents=True)
+        nested = json.dumps(["/py", "-m", "wherewasi", "hook", "codex"])
+        c.write_text("notify = " + json.dumps(["/tool", "turn-ended", "--previous-notify", nested]) + "\n")
+        install.uninstall_codex()
+        self.assertEqual(c.read_text(), 'notify = ["/tool", "turn-ended"]\n')
+
+    def test_old_hooks_that_cannot_be_upgraded_are_reported(self):
+        c = install.codex_config_path()
+        c.parent.mkdir(parents=True)
+        for notify in ("notify = ['/py', '-m', 'wherewasi', 'hook', 'codex']", 'notify = ["/other"]', "model = 1"):
+            c.write_text(notify + "\n")
+            hooks_file = c.with_name("hooks.json")
+            hooks_file.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "/py -m wherewasi hook claude"},
+                {"type": "command", "command": "X=1 /py -m wherewasi hook claude || true"}]}]}}))
+            said = install.install_codex()
+            self.assertEqual(said.startswith("! Codex: can't read"), "'" in notify)
+            self.assertIn("updated 1 hooks", said)
+            self.assertIn("1 edited hooks still use", said)
+        p = install.claude_settings_path()
+        p.parent.mkdir(parents=True)
+        p.write_text(hooks_file.read_text())
+        self.assertIn("1 edited hooks still use", install.install_claude())
+        self.assertIn("1 edited hooks still use", install.install_claude())
+
+    def test_desktop_entry_quotes_the_command(self):
+        self.assertEqual([install._desktop_quote(a) for a in ("/usr/bin/py", "a; 'b'", "100%")], ["/usr/bin/py", "\"a; 'b'\"", "100%%"])
 
     def test_codex_fresh_install_goes_above_tables(self):
         p = install.codex_config_path()

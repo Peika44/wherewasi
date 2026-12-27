@@ -8,6 +8,9 @@ def self_command(*args) -> list:
     import sys
 
     source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    code = (f"import sys; sys.path[:] = [p for p in sys.path if p] + [{source!r}]; "
+    # -E: an empty entry in PYTHONPATH is the current folder too, and Python reads it before this code runs.
+    # The standard library stays first, then this copy of wherewasi, then installed packages.
+    code = (f"import sys; s = {source!r}; "
+            "sys.path[:] = sorted([s] + [p for p in sys.path if p], key=lambda p: p == s or '-packages' in p); "
             "from wherewasi.cli import main; sys.exit(main())")
-    return [sys.executable, "-c", code, *args]
+    return [sys.executable, "-E", "-c", code, *args]

@@ -55,6 +55,57 @@ def _upgrade(argv, agent: str):
     return out
 
 
+def _unhook(argv, agent: str):
+    """argv without our hook: what it chained to, or None if nothing is left. Only ours goes, also when another
+    tool holds it in its --previous-notify."""
+    for i in range(1, len(argv) - 1):
+        if argv[i:i + 2] == ["hook", agent] and any(MARK in str(a) for a in argv[:i]):
+            rest = argv[i + 2:]
+            return rest[1:] or None if rest[:1] == ["--chain"] else None
+    out = list(argv)
+    for i, arg in enumerate(out):
+        if isinstance(arg, str) and arg.startswith("[") and MARK in arg:
+            try:
+                inner = json.loads(arg)
+            except ValueError:
+                continue
+            left = _unhook(inner, agent) if isinstance(inner, list) else inner
+            if left:
+                out[i] = json.dumps(left, ensure_ascii=False)
+            else:
+                del out[i - 1 if str(out[i - 1]).startswith("--") else i:i + 1]
+            break
+    return out
+
+
+def _remove_hooks(hooks) -> int:
+    """Take our commands out of a Claude Code style hooks table. How many there were."""
+    removed = 0
+    for event in list(hooks):
+        new_groups = []
+        for g in hooks[event]:
+            kept = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
+            removed += len(g.get("hooks", [])) - len(kept)
+            if kept:
+                new_groups.append({**g, "hooks": kept})
+        if new_groups:
+            hooks[event] = new_groups
+        else:
+            del hooks[event]
+    return removed
+
+
+_OLD_FORM = re.compile(r"-m\s+wherewasi\s+hook\b")
+
+
+def _left_over(hooks) -> str:
+    """Old commands someone changed by hand: not ours to rewrite, but say so."""
+    n = sum(bool(_OLD_FORM.search(h.get("command", ""))) for groups in (hooks or {}).values() for g in groups
+            for h in g.get("hooks", []))
+    return (f"\n! {n} edited hooks still use `python -m wherewasi`, which can run files from the project folder. "
+            f"Replace that part with:\n  {shlex.join(hook_command('claude'))}") if n else ""
+
+
 def _upgrade_hooks(hooks) -> int:
     """The same for the shell commands of a Claude Code style hooks table. How many changed."""
     changed = 0
@@ -94,13 +145,13 @@ def install_claude() -> str:
         groups.append(group)
         added.append(event)
     if not added and not upgraded:
-        return f"= Claude Code: already installed in {p}"
+        return f"= Claude Code: already installed in {p}" + _left_over(hooks)
     p.parent.mkdir(parents=True, exist_ok=True)
     _backup(p)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
     done = [f"added {', '.join(added)} hooks"] if added else []
     done += [f"made {upgraded} older hooks safe in untrusted folders"] if upgraded else []
-    return f"+ Claude Code: {', '.join(done)} in {p}"
+    return f"+ Claude Code: {', '.join(done)} in {p}" + _left_over(hooks)
 
 
 def uninstall_claude() -> str:
@@ -109,18 +160,7 @@ def uninstall_claude() -> str:
         return f"= Claude Code: {p} does not exist"
     data = json.loads(p.read_text("utf-8") or "{}")
     hooks = data.get("hooks") or {}
-    removed = 0
-    for event in list(hooks):
-        new_groups = []
-        for g in hooks[event]:
-            kept = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
-            removed += len(g.get("hooks", [])) - len(kept)
-            if kept:
-                new_groups.append({**g, "hooks": kept})
-        if new_groups:
-            hooks[event] = new_groups
-        else:
-            del hooks[event]
+    removed = _remove_hooks(hooks)
     if not hooks:
         data.pop("hooks", None)
     if not removed:
@@ -153,16 +193,21 @@ def _upgrade_codex_hooks() -> str:
     try:
         data = json.loads(p.read_text("utf-8"))
         changed = _upgrade_hooks(data.get("hooks"))
+        left = _left_over(data.get("hooks"))
     except (OSError, ValueError, AttributeError, TypeError):
         return ""
     if not changed:
-        return ""
+        return left
     _backup(p)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
-    return f"\n! Codex: updated {changed} hooks in {p}. Open `codex`, run /hooks and approve them: until then they don't run"
+    return f"\n! Codex: updated {changed} hooks in {p}. Open `codex`, run /hooks and approve them: until then they don't run" + left
 
 
 def install_codex() -> str:
+    return _install_notify() + _upgrade_codex_hooks()
+
+
+def _install_notify() -> str:
     p = codex_config_path()
     text = p.read_text("utf-8") if p.exists() else ""
     lines = text.splitlines()
@@ -173,16 +218,20 @@ def install_codex() -> str:
             m = _NOTIFY_LINE.match(lines[i])
             if MARK in lines[i]:
                 try:
-                    old = json.loads(m.group(1)) if m else []
+                    old = json.loads(m.group(1)) if m else None
                 except ValueError:
-                    old = []
+                    old = None
+                if old is None and "-m" in lines[i]:
+                    return (f"! Codex: can't read the `notify` in {p}. It uses `python -m wherewasi`, which can run files "
+                            f"from the project folder. Replace that part with:\n  {_toml_array(hook_command('codex'))[1:-1]}")
+                old = old or []
                 new = _upgrade(old, "codex")
                 if new == old:
-                    return f"= Codex: already installed in {p}" + _upgrade_codex_hooks()
+                    return f"= Codex: already installed in {p}"
                 _backup(p)
                 lines[i] = f"notify = {_toml_array(new)}" + (f"  {m.group(2)}" if m.group(2) else "")
                 p.write_text("\n".join(lines) + "\n", "utf-8")
-                return f"+ Codex: made the older notify safe in untrusted folders in {p}" + _upgrade_codex_hooks()
+                return f"+ Codex: made the older notify safe in untrusted folders in {p}"
             try:
                 old = json.loads(m.group(1)) if m else None
             except Exception:
@@ -202,6 +251,24 @@ def install_codex() -> str:
 
 
 def uninstall_codex() -> str:
+    return _uninstall_notify() + _uninstall_codex_hooks()
+
+
+def _uninstall_codex_hooks() -> str:
+    p = codex_config_path().with_name("hooks.json")
+    try:
+        data = json.loads(p.read_text("utf-8"))
+        removed = _remove_hooks(data["hooks"])
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return ""
+    if not removed:
+        return ""
+    _backup(p)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return f"\n- Codex: removed {removed} hooks from {p}"
+
+
+def _uninstall_notify() -> str:
     p = codex_config_path()
     if not p.exists():
         return f"= Codex: {p} does not exist"
@@ -212,13 +279,17 @@ def uninstall_codex() -> str:
             changed = True
             continue
         if re.match(r"^\s*notify\s*=", line) and MARK in line:
-            changed = True
             m = _NOTIFY_LINE.match(line)
-            arr = json.loads(m.group(1)) if m else []
-            if "--chain" in arr:
-                old = arr[arr.index("--chain") + 1 :]
-                if old:
-                    out.append(f"notify = {_toml_array(old)}")
+            try:
+                arr = json.loads(m.group(1)) if m else None
+            except ValueError:
+                arr = None
+            if not isinstance(arr, list):
+                return f"! Codex: can't read the `notify` in {p}; remove wherewasi from it yourself"
+            changed = True
+            left = _unhook(arr, "codex")
+            if left:
+                out.append(f"notify = {_toml_array(left)}")
             continue
         out.append(line)
     if not changed:
@@ -256,6 +327,12 @@ def _applescript_str(s: str) -> str:
 
 def handler_command() -> list:
     return self_command("_open")
+
+
+def _desktop_quote(arg: str) -> str:
+    """One argument of a .desktop Exec line: only double quotes count there, and % starts a field code."""
+    arg = arg.replace("%", "%%")
+    return arg if re.fullmatch(r"[\w@%+=:,./-]+", arg) else '"' + re.sub(r'(["`$\\])', r"\\\\\1", arg) + '"'
 
 
 def install_links() -> str:
@@ -298,7 +375,7 @@ def install_links() -> str:
         p = linux_desktop_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("[Desktop Entry]\nType=Application\nName=wherewasi links\nNoDisplay=true\n"
-                     f"Exec={cmd} %u\nMimeType=x-scheme-handler/wwi;\n", "utf-8")
+                     f"Exec={' '.join(map(_desktop_quote, handler_command()))} %u\nMimeType=x-scheme-handler/wwi;\n", "utf-8")
         if shutil.which("xdg-mime"):
             subprocess.run(["xdg-mime", "default", p.name, "x-scheme-handler/wwi"], capture_output=True)
         _links_marker().write_text(str(p), "utf-8")
